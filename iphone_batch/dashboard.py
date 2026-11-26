@@ -734,6 +734,57 @@ def main():
                     return self.respond(200,sms_task_runner.cancel(identifier))
                 except ValueError as exc:
                     return self.respond(400,{'error':str(exc)})
+            if self.path == '/api/usb-stability/run':
+                try:
+                    script = ROOT / 'iphone_batch' / 'usb_stability.ps1'
+                    if not script.is_file():
+                        raise ValueError('USB 稳定性脚本缺失，请重新安装工作台')
+                    if os.name != 'nt':
+                        raise ValueError('此功能仅支持 Windows')
+                    import ctypes
+                    class ShellExecuteInfo(ctypes.Structure):
+                        _fields_ = [
+                            ('cbSize', ctypes.c_ulong), ('fMask', ctypes.c_ulong),
+                            ('hwnd', ctypes.c_void_p), ('lpVerb', ctypes.c_wchar_p),
+                            ('lpFile', ctypes.c_wchar_p), ('lpParameters', ctypes.c_wchar_p),
+                            ('lpDirectory', ctypes.c_wchar_p), ('nShow', ctypes.c_int),
+                            ('hInstApp', ctypes.c_void_p), ('lpIDList', ctypes.c_void_p),
+                            ('lpClass', ctypes.c_wchar_p), ('hkeyClass', ctypes.c_void_p),
+                            ('dwHotKey', ctypes.c_ulong), ('hIcon', ctypes.c_void_p),
+                            ('hProcess', ctypes.c_void_p),
+                        ]
+                    info = ShellExecuteInfo()
+                    info.cbSize = ctypes.sizeof(info)
+                    info.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+                    info.lpVerb = 'runas'
+                    info.lpFile = 'powershell.exe'
+                    info.lpParameters = subprocess.list2cmdline(
+                        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)])
+                    info.lpDirectory = str(ROOT)
+                    info.nShow = 1  # Show the console so its explanations are readable.
+                    shell = ctypes.windll.shell32
+                    shell.ShellExecuteExW.argtypes = [ctypes.POINTER(ShellExecuteInfo)]
+                    shell.ShellExecuteExW.restype = ctypes.c_int
+                    if not shell.ShellExecuteExW(ctypes.byref(info)):
+                        error = ctypes.get_last_error()
+                        if error == 1223:
+                            raise ValueError('已取消管理员授权；未做任何修改')
+                        raise ctypes.WinError(error)
+                    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+                    kernel.GetProcessId.argtypes = [ctypes.c_void_p]
+                    kernel.GetProcessId.restype = ctypes.c_ulong
+                    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+                    kernel.CloseHandle.restype = ctypes.c_int
+                    try:
+                        pid = kernel.GetProcessId(info.hProcess)
+                    finally:
+                        kernel.CloseHandle(info.hProcess)
+                    if not pid:
+                        raise ValueError('管理员脚本未成功启动')
+                    return self.respond(200, {'ok': True, 'pid': pid,
+                        'message': '已请求管理员运行设备掉线防护脚本，请在弹窗中点“是”，并按脚本窗口说明操作。'})
+                except (ValueError, OSError) as exc:
+                    return self.respond(400, {'error': str(exc)})
             if self.path == '/api/foreground':
                 try:
                     length = int(self.headers.get('Content-Length', '0'))

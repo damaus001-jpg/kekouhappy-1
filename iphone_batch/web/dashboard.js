@@ -497,6 +497,17 @@ revealDeveloperModeButton?.addEventListener('click',async()=>{
  }catch(error){if(active===device)developerModeStatus.textContent='设备 '+label+'：'+error.message;}
  finally{revealingDeveloperMode=false;syncDeveloperModeButton();}
 });
+let usbStabilityRunning=false;
+const usbStabilityButton=document.getElementById('usb-stability-run');
+usbStabilityButton?.addEventListener('click',async()=>{
+ if(usbStabilityRunning||devicePreview)return;
+ usbStabilityRunning=true;usbStabilityButton.disabled=true;
+ try{
+  const result=await deviceRequest('/api/usb-stability/run',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},8000);
+  notice(result.message||'已请求运行设备掉线防护脚本');
+ }catch(error){notice('请求失败：'+error.message);}
+ finally{usbStabilityRunning=false;usbStabilityButton.disabled=false;}
+});
 let previewSelection=null;
 const previewDevices=Array.from({length:20},(_,i)=>({
  udid:'preview-device-'+(i+1),number:String(i+1).padStart(2,'0'),name:'iPhone '+(i+1),
