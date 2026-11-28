@@ -213,9 +213,18 @@ async def raw_page(service, full=False, settle=0):
 
 
 async def compose_toolbar(service):
-    """Recognize the Messages list using its fixed footer only."""
-    footer = await read_message_footer(service)
-    if footer['page_type'] != 'message_list' or not footer['compose_available']:
+    """Recognize the Messages list using its fixed footer only.
+
+    A single reverse scan can miss the fixed footer during page transitions,
+    so retry the short scan a few times before giving up.
+    """
+    footer = None
+    for _attempt in range(3):
+        footer = await read_message_footer(service)
+        if footer['page_type'] == 'message_list' and footer['compose_available']:
+            break
+        await asyncio.sleep(.5)
+    else:
         return None
     records = ScanResult(footer['raw_elements'])
     records.complete = False
@@ -468,6 +477,13 @@ async def open_phone_conversation(service, phone, number):
     return current
 
 
+async def toolbar_missing_message(service):
+    footer = await read_message_footer(service)
+    captions = [row.get('caption') or '' for row in footer.get('raw_elements', [])]
+    return ('未确认短信列表底部工具条（已重试底部扫描）：'
+            + ('；'.join(captions) if captions else '未读到任何底部元素'))
+
+
 async def list_page(service, phone, toolbar_only=False):
     if toolbar_only:
         toolbar = await compose_toolbar(service)
@@ -492,7 +508,12 @@ async def list_page(service, phone, toolbar_only=False):
             toolbar = await compose_toolbar(service)
             if toolbar is not None:
                 return toolbar
+            raise ValueError(await toolbar_missing_message(service))
         records = await raw_page(service)
+    if toolbar_only:
+        # Shortest-path callers never fall back to the full top-header scan:
+        # its false failures produced the frequent 未确认短信列表页面 errors.
+        raise ValueError(await toolbar_missing_message(service))
     try:
         unread_records(records)
     except ValueError:

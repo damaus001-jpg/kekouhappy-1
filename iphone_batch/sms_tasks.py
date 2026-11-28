@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
+import math
 import random
 import re
 import threading
@@ -54,6 +55,40 @@ def _scheduled_epoch(value):
     if epoch <= time.time():
         raise ValueError("请选择未来的定时开始时间")
     return epoch
+
+
+def _validate_schedule(body):
+    """Validate the daily-window block: window, lognormal pace, per-hour guard.
+
+    The per-hour limit is a guard rail, not a throughput target: the actual
+    pace comes from ``interval_mean`` drawn from a lognormal distribution.
+    """
+    schedule = body.get("schedule")
+    if not isinstance(schedule, dict) or set(schedule) - {"window_start", "window_end",
+                                                          "interval_mean", "sigma", "per_hour"}:
+        raise ValueError("每日窗口参数无效")
+    window_start = schedule.get("window_start")
+    window_end = schedule.get("window_end")
+    if not isinstance(window_start, str) or not isinstance(window_end, str):
+        raise ValueError("每日窗口时间无效")
+    try:
+        start = datetime.strptime(window_start, "%H:%M")
+        end = datetime.strptime(window_end, "%H:%M")
+    except ValueError:
+        raise ValueError("每日窗口时间格式无效") from None
+    if start >= end:
+        raise ValueError("每日窗口结束时间必须晚于开始时间（暂不支持跨零点窗口）")
+    interval_mean = schedule.get("interval_mean")
+    if type(interval_mean) is not int or not 30 <= interval_mean <= 7200:
+        raise ValueError("平均间隔须为 30–7200 秒")
+    sigma = schedule.get("sigma")
+    if isinstance(sigma, bool) or not isinstance(sigma, (int, float)) or not 0.05 <= sigma <= 1.5:
+        raise ValueError("间隔波动 σ 须在 0.05–1.5 之间")
+    per_hour = schedule.get("per_hour")
+    if type(per_hour) is not int or not 1 <= per_hour <= 60:
+        raise ValueError("每小时最多条数须为 1–60")
+    return {"window_start": window_start, "window_end": window_end,
+            "interval_mean": interval_mean, "sigma": float(sigma), "per_hour": per_hour}
 
 
 class SmsTaskRunner:
@@ -129,7 +164,8 @@ class SmsTaskRunner:
                 if not isinstance(job, dict) or job.get("id") != path.stem:
                     continue
                 job['concurrency'] = min(MAX_IN_FLIGHT, job.get('concurrency', 1))
-                if job.get("status") == "running":
+                if job.get("status") in ("running", "paused"):
+                    was_paused = job.get("status") == "paused"
                     for item in job.get("items", []):
                         unit = self._read_unit(self._unit_path(job["id"], item.get("index")))
                         if unit.get("status") == "sent_verified":
@@ -144,12 +180,17 @@ class SmsTaskRunner:
                             item["status"] = "queued"
                             item["error"] = None
                     uncertain = any(item.get("status") == "uncertain" for item in job.get("items", []))
-                    job["status"] = "uncertain" if uncertain else "queued"
-                    job["error"] = ("存在发送结果不明的号码，需人工核对；未自动重试"
-                                    if uncertain else None)
-                    if job.get('navigation_failed') and not uncertain:
-                        job['status'] = 'failed'
-                        job['error'] = '已发送，返回短信列表失败；该设备已停止，其余设备继续发送'
+                    if was_paused:
+                        job["status"] = "paused"
+                        job["error"] = ("已暂停；存在发送结果不明的号码，需人工核对后继续"
+                                        if uncertain else "已暂停：剩余号码未发送，可点“全部开始”恢复")
+                    else:
+                        job["status"] = "uncertain" if uncertain else "queued"
+                        job["error"] = ("存在发送结果不明的号码，需人工核对；未自动重试"
+                                        if uncertain else None)
+                        if job.get('navigation_failed') and not uncertain:
+                            job['status'] = 'failed'
+                            job['error'] = '已发送，返回短信列表失败；该设备已停止，其余设备继续发送'
                     self._save(job)
                 self.jobs[job["id"]] = job
             except (OSError, ValueError, TypeError):
@@ -158,7 +199,8 @@ class SmsTaskRunner:
     def create(self, body):
         if not isinstance(body, dict):
             raise ValueError("短信任务格式无效")
-        if set(body) - {"name", "numbers", "texts", "devices", "concurrency", "startMode", "startAt", "timezone"}:
+        if set(body) - {"name", "numbers", "texts", "devices", "concurrency", "startMode",
+                        "startAt", "timezone", "schedule"}:
             raise ValueError("短信任务包含不支持的字段")
         name = body.get("name", "")
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80:
@@ -184,6 +226,14 @@ class SmsTaskRunner:
         devices = body.get("devices")
         if not isinstance(devices, dict) or not devices or len(devices) > 20:
             raise ValueError("请至少选择一台、最多 20 台设备")
+        mode = body.get("startMode")
+        if mode not in ("immediate", "scheduled", "daily_window"):
+            raise ValueError("执行时间模式无效")
+        schedule = None
+        if mode == "daily_window":
+            schedule = _validate_schedule(body)
+        elif body.get("schedule") is not None:
+            raise ValueError("非每日窗口任务不应包含窗口参数")
         selected = []
         current = self.device_lookup()
         for udid, interval in devices.items():
@@ -191,6 +241,11 @@ class SmsTaskRunner:
                 raise ValueError("所选设备已不存在，请刷新后重试")
             if not isinstance(interval, dict) or set(interval) - {"min", "max"}:
                 raise ValueError("设备发送间隔无效")
+            if mode == "daily_window":
+                # Daily-window jobs share the task-level lognormal pace; the
+                # per-device min/max fields are ignored for this mode.
+                selected.append({"udid": udid, "window_offset": None, "recent_sends": []})
+                continue
             low, high = interval.get("min"), interval.get("max")
             if (type(low) is not int or type(high) is not int or low < 1 or high < low or high > 86400):
                 raise ValueError("设备发送间隔须为 1–86400 秒，最大值不能小于最小值")
@@ -200,16 +255,13 @@ class SmsTaskRunner:
         concurrency = body.get("concurrency")
         if type(concurrency) is not int or not 1 <= concurrency <= min(MAX_IN_FLIGHT, len(selected)):
             raise ValueError("在途自动发送同时最多 3 台，且不能超过所选设备数")
-        mode = body.get("startMode")
-        if mode not in ("immediate", "scheduled"):
-            raise ValueError("执行时间模式无效")
         start_at = None
         due_at = time.time()
         if mode == "scheduled":
             start_at = body.get("startAt")
             due_at = _scheduled_epoch(start_at)
         elif body.get("startAt") is not None:
-            raise ValueError("立即发送任务不应包含定时时间")
+            raise ValueError("立即发送或每日窗口任务不应包含定时时间")
         zone = body.get("timezone")
         if zone is not None and (not isinstance(zone, str) or len(zone) > 100):
             raise ValueError("本地时区标识无效")
@@ -236,10 +288,11 @@ class SmsTaskRunner:
         now = _iso_now()
         job = {"version": 1, "id": identifier, "name": name.strip(), "created_at": now,
                "updated_at": now, "start_mode": mode, "start_at": start_at, "due_at": due_at,
-               "timezone": zone,
+               "timezone": zone, "schedule": schedule,
                "concurrency": concurrency, "devices": selected, "texts": texts,
-               "status": "queued" if mode == "immediate" else "scheduled",
+               "status": "queued" if mode != "scheduled" else "scheduled",
                "removed_duplicates": removed_duplicates,
+               "paused_devices": [], "cancelled_devices": [],
                "items": items, "cancel_requested": False, "error": None}
         with self.lock:
             self._save(job)
@@ -273,7 +326,7 @@ class SmsTaskRunner:
                     'due_at':job.get('due_at'),'total':len(items),'sent':len(sent),'failed':len(failed),
                     'detailed':detailed,'new':len(sent)-detailed,
                     'failed_numbers':[{'number':i.get('number'),'device':i.get('device'),'error':i.get('error')} for i in failed]})
-        priority={'running':0,'waiting_for_device':0,'queued':0,'scheduled':1}
+        priority={'running':0,'waiting_for_device':0,'queued':0,'paused':0,'scheduled':1}
         rows.sort(key=lambda row:(priority.get(row['status'],2),-(_epoch(row.get('due_at')) if row['status']=='scheduled' else _epoch(row.get('created_at')))))
         return rows
 
@@ -282,6 +335,8 @@ class SmsTaskRunner:
         counts = {}
         for item in job.get("items", []):
             counts[item.get("status", "unknown")] = counts.get(item.get("status", "unknown"), 0) + 1
+        paused_devices = set(job.get("paused_devices") or ())
+        cancelled_devices = set(job.get("cancelled_devices") or ())
         device_rows=[]
         for device in job.get('devices', []):
             assigned=[item for item in job.get('items', []) if item.get('device')==device.get('udid')]
@@ -289,10 +344,18 @@ class SmsTaskRunner:
                 'sent':sum(item.get('status')=='sent_verified' for item in assigned),
                 'remaining':sum(item.get('status') not in ('sent_verified','cancelled','skipped') for item in assigned),
                 'failed':sum(item.get('status') in ('failed','uncertain','skipped') or item.get('phase')=='return_failed' for item in assigned),
+                'paused':device['udid'] in paused_devices,
+                'cancelled':device['udid'] in cancelled_devices,
                 'failure':next((item.get('error') for item in assigned if item.get('error')),None)})
-        return {key: value for key, value in job.items() if key not in ("texts", "items")} | {
+        public_devices = [{key: value for key, value in row.items()
+                           if key not in ("recent_sends", "window_offset")}
+                          for row in job.get("devices", [])]
+        return {key: value for key, value in job.items() if key not in ("texts", "items", "devices")} | {
+            "devices": public_devices,
             "total": len(job.get("items", [])), "counts": counts, "device_progress":device_rows,
             'in_flight': len({item['device'] for item in job.get('items', []) if item.get('status') == 'sending'}),
+            'waiting_window': len({item['device'] for item in job.get('items', [])
+                if item.get('status') == 'queued' and item.get('phase') == 'waiting_window'}),
             'waiting_next_compose': len({item['device'] for item in job.get('items', [])
                 if item.get('status') == 'queued' and item.get('phase') == 'waiting_next_compose'}),
             "items": [{key: item.get(key) for key in
@@ -313,7 +376,111 @@ class SmsTaskRunner:
                     if item.get("status") == "queued":
                         item["status"] = "cancelled"
             self._save(job)
-            self.halt.set()
+            if self.active_id == identifier:
+                self.halt.set()
+            return self._public(job)
+
+    def pause(self, identifier):
+        """Pause before the next number; every queued number stays resumable.
+
+        An in-flight unit finishes and records its real result. Pausing a job
+        that is not the one currently running must not disturb the running job.
+        """
+        with self.lock:
+            job = self.jobs.get(identifier)
+            if not job:
+                raise ValueError("短信任务不存在")
+            if job.get("status") in TERMINAL or job.get("status") == "paused":
+                return self._public(job)
+            job["paused"] = True
+            job["status"] = "paused"
+            job["error"] = "已暂停：剩余号码未发送，可点“全部开始”恢复"
+            self._save(job)
+            if self.active_id == identifier:
+                self.halt.set()
+            return self._public(job)
+
+    def _job_device(self, identifier, udid):
+        job = self.jobs.get(identifier)
+        if not job:
+            raise ValueError("短信任务不存在")
+        if udid not in {row["udid"] for row in job.get("devices", [])}:
+            raise ValueError("任务中不存在该设备")
+        return job
+
+    def pause_device(self, identifier, udid):
+        with self.lock:
+            job = self._job_device(identifier, udid)
+            paused = set(job.get("paused_devices") or ())
+            if udid not in paused:
+                job["paused_devices"] = sorted(paused | {udid})
+                self._save(job)
+            return self._public(job)
+
+    def resume_device(self, identifier, udid):
+        with self.lock:
+            job = self._job_device(identifier, udid)
+            paused = set(job.get("paused_devices") or ())
+            if udid in paused:
+                paused.discard(udid)
+                job["paused_devices"] = sorted(paused)
+                self._save(job)
+            return self._public(job)
+
+    def cancel_device(self, identifier, udid):
+        with self.lock:
+            job = self._job_device(identifier, udid)
+            cancelled = set(job.get("cancelled_devices") or ())
+            changed = udid not in cancelled
+            if changed:
+                job["cancelled_devices"] = sorted(cancelled | {udid})
+                for item in job.get("items", []):
+                    if item.get("device") == udid and item.get("status") == "queued":
+                        item["status"] = "cancelled"
+                        item["error"] = "已取消此设备的剩余号码"
+            self._save(job)
+            return self._public(job)
+
+    def resume_paused(self, identifier):
+        """Resume a paused task: keep receipts and uncertain markers, queue the rest."""
+        with self.lock:
+            original = self.jobs.get(identifier)
+            if not original or original.get("status") != "paused":
+                raise ValueError("只能继续已暂停的任务")
+            if self.active_id is not None:
+                raise ValueError("请等待当前发送任务停止后再继续")
+            job = deepcopy(original)
+            for item in job["items"]:
+                path = self._unit_path(identifier, item["index"])
+                unit = self._read_unit(path)
+                if path.exists() and (not unit or any(unit.get(key) != item.get(key)
+                        for key in ("task_id", "index", "device", "number", "text"))):
+                    raise ValueError("任务发送记录不匹配，不能继续")
+                if unit.get("status") == "sent_verified":
+                    item.update(status="sent_verified", phase="finished",
+                                last_send_at=unit.get("sent_at"), error=None)
+                    continue
+                if item.get("status") == "cancelled":
+                    continue
+                if item.get("status") in ("uncertain", "skipped"):
+                    item.update(status="skipped", phase="skipped",
+                                error="发送结果不明，已跳过且未重发；请核对手机")
+                    continue
+                if (unit.get("send_requested_at") or unit.get("status") == "send_requested"
+                        or item.get("status") in ("sending", "send_requested")):
+                    raise ValueError("存在发送结果未确认的号码，禁止自动重发")
+                if item.get("status") == "failed":
+                    # Resume continues only the unsent queue; previously failed
+                    # numbers stay failed until the owner uses 重发失败号码.
+                    continue
+                if item.get("status") != "queued":
+                    raise ValueError("任务中存在不能自动继续的号码")
+                item.update(status="queued", phase="waiting_slot", error=None)
+            job.update(status="queued", due_at=time.time(), retry_at=0,
+                       paused=False, paused_devices=[], cancel_requested=False,
+                       navigation_failed=False, error=None)
+            self._save(job)
+            self.jobs[identifier] = job
             return self._public(job)
 
     def resume_unsent(self, identifier, include_uncertain=False):
@@ -395,17 +562,87 @@ class SmsTaskRunner:
             item.update(changes)
             self._save(job)
 
-    def _wait_interval(self, seconds):
+    def _wait_interval(self, seconds, *, identifier=None, device=None):
         deadline = time.monotonic() + seconds
         while not self.halt.is_set() and not self.stopping.is_set():
+            if identifier is not None and device is not None:
+                job = self._get(identifier)
+                if device in job.get("paused_devices", ()):
+                    return False
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return True
             self.halt.wait(min(.5, remaining))
         return False
 
+    def _await_device(self, identifier, device):
+        """Wait while this device is individually paused; False means stop this queue."""
+        while True:
+            if self.stopping.is_set() or self.halt.is_set():
+                return False
+            job = self._get(identifier)
+            if job.get("cancel_requested") or device in job.get("cancelled_devices", ()):
+                return False
+            if device not in job.get("paused_devices", ()):
+                return True
+            self.halt.wait(.5)
+
     def _run_device(self, identifier, device):
         self._run_device_queue(identifier, device)
+
+    def _window_epochs(self, schedule, now=None):
+        """Today's [start, end] and tomorrow's start in local wall-clock time."""
+        local = datetime.fromtimestamp(time.time() if now is None else now).astimezone()
+
+        def day_epoch(day, hhmm):
+            hour, minute = map(int, hhmm.split(":"))
+            return datetime.combine(day, datetime.strptime(hhmm, "%H:%M").time()).astimezone().timestamp()
+
+        return (day_epoch(local.date(), schedule["window_start"]),
+                day_epoch(local.date(), schedule["window_end"]),
+                day_epoch(local.date() + timedelta(days=1), schedule["window_start"]))
+
+    def _lognormal_delay(self, schedule):
+        """Sample one interval from a lognormal with the configured mean and sigma."""
+        mean = schedule["interval_mean"]
+        sigma = schedule["sigma"]
+        mu = math.log(mean) - sigma * sigma / 2
+        return max(1, int(round(random.lognormvariate(mu, sigma))))
+
+    def _device_due(self, identifier, device, now=None):
+        """Earliest compose time for one device, honouring window and rate guard."""
+        job = self._get(identifier)
+        schedule = job.get("schedule")
+        current = time.time() if now is None else now
+        if not schedule:
+            return self._next_compose_at(identifier, device)
+        row = next(row for row in job["devices"] if row["udid"] == device)
+        window_start, window_end, tomorrow_start = self._window_epochs(schedule, current)
+        offset = row.get("window_offset")
+        if offset is None:
+            # The first message of a window should not fire exactly on the hour.
+            offset = random.uniform(0, 300)
+            row["window_offset"] = offset
+        if current < window_start:
+            return window_start + offset
+        if current >= window_end:
+            return tomorrow_start + offset
+        due = self._next_compose_at(identifier, device)
+        if due < window_start:
+            due = window_start + offset
+        elif due > window_end:
+            due = tomorrow_start + offset
+        # Sliding 60-minute guard rail. The lognormal pace normally stays well
+        # below the limit; this only postpones a burst that would exceed it.
+        recent = [at for at in row.get("recent_sends", []) if at > current - 3600]
+        row["recent_sends"] = recent
+        if len(recent) >= schedule["per_hour"]:
+            rate_ok = recent[0] + 3600
+            if rate_ok > due:
+                due = rate_ok
+        if due > window_end:
+            due = tomorrow_start + offset
+        return due
 
     def _next_compose_at(self, identifier, device):
         """Persisted send-action clock; receipt and return navigation consume the gap."""
@@ -418,19 +655,24 @@ class SmsTaskRunner:
                 continue
             unit = self._read_unit(self._unit_path(identifier, item['index']))
             anchor = _epoch(unit.get('send_requested_at')) or _epoch(unit.get('sent_at')) or _epoch(item.get('last_send_at'))
-            delay = unit.get('next_delay_seconds') or item.get('next_delay_seconds') or interval['max']
+            delay = unit.get('next_delay_seconds') or item.get('next_delay_seconds') or interval.get('max') or 0
             return max(item.get('next_compose_at', 0), anchor + delay if anchor else 0)
         return 0
 
     def _run_device_queue(self, identifier, device):
         job = self._get(identifier)
         interval = next(row for row in job["devices"] if row["udid"] == device)
+        schedule = job.get("schedule")
         indices = [item["index"] for item in job["items"] if item["device"] == device]
         for index in indices:
             if self.stopping.is_set() or self.halt.is_set():
                 return
             job = self._get(identifier)
-            if job.get("cancel_requested"):
+            if job.get("cancel_requested") or job.get("paused"):
+                return
+            if device in job.get("cancelled_devices", ()):
+                return
+            if not self._await_device(identifier, device):
                 return
             item = job["items"][index]
             if item.get("status") != "queued":
@@ -441,21 +683,35 @@ class SmsTaskRunner:
                     self._update_item(identifier, index, status='skipped', phase='skipped',
                                       error='发送结果不明，已跳过且未重发；请核对手机')
                 continue
-            due = self._next_compose_at(identifier, device)
-            if due > time.time():
-                self._update_item(identifier, index, phase='waiting_next_compose', next_compose_at=due)
-                if not self._wait_interval(due - time.time()):
-                    return
+            due = self._device_due(identifier, device)
+            while due > time.time():
+                self._update_item(identifier, index,
+                                  phase='waiting_window' if schedule else 'waiting_next_compose',
+                                  next_compose_at=due)
+                if not self._wait_interval(due - time.time(), identifier=identifier, device=device):
+                    if not self._await_device(identifier, device):
+                        return
+                    due = self._device_due(identifier, device)
+                    continue
+                break
             self._update_item(identifier, index, phase='waiting_slot')
             while not self.slots.acquire(timeout=.2):
                 if self.stopping.is_set() or self.halt.is_set():
                     return
+                if not self._await_device(identifier, device):
+                    return
             if self.stopping.is_set() or self.halt.is_set():
+                self.slots.release()
+                return
+            if not self._await_device(identifier, device):
                 self.slots.release()
                 return
             try:
                 self.device_activity(device, True)
-                delay = random.randint(interval['min'], interval['max'])
+                if schedule:
+                    delay = self._lognormal_delay(schedule)
+                else:
+                    delay = random.randint(interval['min'], interval['max'])
                 self._update_item(identifier, index, status='sending', attempts=1, error=None,
                                   next_delay_seconds=delay, phase='in_flight')
                 unit_path = self._write_unit(identifier, self._get(identifier)['items'][index])
@@ -469,7 +725,12 @@ class SmsTaskRunner:
                     self._update_item(identifier, index, status='queued', phase='waiting_device', error=None)
                     with self.lock:
                         job = self.jobs[identifier]
-                        job.update(status='waiting_for_device', retry_at=time.time() + 5, error=str(exc)[:300])
+                        if job.get('paused'):
+                            job.update(status='paused', retry_at=0,
+                                       error='已暂停：剩余号码未发送，可点“全部开始”恢复')
+                        else:
+                            job.update(status='waiting_for_device', retry_at=time.time() + 5,
+                                       error=str(exc)[:300])
                         self._save(job)
                     self.halt.set()
                     return
@@ -497,8 +758,26 @@ class SmsTaskRunner:
                     continue
                 sent_at = unit.get('sent_at') or _iso_now()
                 anchor = _epoch(unit.get('send_requested_at')) or _epoch(sent_at)
-                self._update_item(identifier, index, status='sent_verified', last_send_at=sent_at,
-                    send_requested=False, phase='finished', error=None, next_compose_at=anchor + delay)
+                if schedule:
+                    # Keep the persisted clock inside the daily window: a send
+                    # whose interval would land after the window end waits for
+                    # the next window instead of firing at night.
+                    _, window_end, tomorrow_start = self._window_epochs(schedule, anchor)
+                    next_at = anchor + delay
+                    if next_at > window_end:
+                        row = next(row for row in self._get(identifier)["devices"] if row["udid"] == device)
+                        next_at = tomorrow_start + (row.get("window_offset") or 0)
+                    self._update_item(identifier, index, status='sent_verified', last_send_at=sent_at,
+                        send_requested=False, phase='finished', error=None, next_compose_at=next_at)
+                    with self.lock:
+                        job = self.jobs[identifier]
+                        row = next(row for row in job["devices"] if row["udid"] == device)
+                        row.setdefault("recent_sends", []).append(anchor)
+                        row["recent_sends"] = [at for at in row["recent_sends"] if at > anchor - 3600]
+                        self._save(job)
+                else:
+                    self._update_item(identifier, index, status='sent_verified', last_send_at=sent_at,
+                        send_requested=False, phase='finished', error=None, next_compose_at=anchor + delay)
             finally:
                 try:
                     self.device_activity(device, False)
@@ -522,6 +801,11 @@ class SmsTaskRunner:
                     self.halt.set()
         with self.lock:
             job = self.jobs[identifier]
+            if job.get("paused"):
+                job["status"] = "paused"
+                job["error"] = "已暂停：剩余号码未发送，可点“全部开始”恢复"
+                self._save(job)
+                return
             states = {item.get("status") for item in job["items"]}
             if "uncertain" in states:
                 job["status"] = "uncertain"
@@ -546,6 +830,9 @@ class SmsTaskRunner:
                     if item.get("status") == "queued":
                         item["status"] = "cancelled"
                 job["status"] = "cancelled"
+            elif job.get("cancelled_devices") and "cancelled" in states:
+                job["status"] = "cancelled"
+                job["error"] = "已取消所选设备的剩余号码；其余号码已按结果记录"
             elif job.get("status") == "waiting_for_device":
                 pass
             elif self.stopping.is_set() and any(item.get("status") == "queued" for item in job["items"]):

@@ -1,12 +1,14 @@
 import json
 from pathlib import Path
+import statistics
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sms_tasks import SmsTaskRunner, SmsTaskWait
+from sms_tasks import SmsTaskRunner, SmsTaskWait, _iso_now
 
 
 class SmsTaskRunnerTests(unittest.TestCase):
@@ -332,7 +334,7 @@ class SmsTaskRunnerTests(unittest.TestCase):
             SmsTaskRunner.write_unit_status(path, unit, 'sent_verified',
                 sent_at=datetime.fromtimestamp(clock[0], timezone.utc).isoformat())
             return 'sent_verified'
-        def wait(seconds):
+        def wait(seconds, identifier=None, device=None):
             waits.append(seconds)
             snapshot = self.runner.snapshot(task['id'])
             self.assertEqual(snapshot['waiting_next_compose'], 1)
@@ -373,7 +375,7 @@ class SmsTaskRunnerTests(unittest.TestCase):
             if device == 'phone-b':
                 other_sent.set()
             return 'sent_verified'
-        def wait(_seconds):
+        def wait(_seconds, identifier=None, device=None):
             entered_wait.set()
             self.assertTrue(other_sent.wait(2), 'second device was starved by the first device interval')
             return True
@@ -452,10 +454,253 @@ class SmsTaskRunnerTests(unittest.TestCase):
         restored = SmsTaskRunner(self.temp.name, lambda: self.devices, self.deliver, self.stopping)
         waits = []
         with patch('sms_tasks.time.time', return_value=1020), \
-                patch.object(restored, '_wait_interval', side_effect=lambda delay: waits.append(delay) or True):
+                patch.object(restored, '_wait_interval', side_effect=lambda delay, **kwargs: waits.append(delay) or True):
             restored._run_job(task['id'])
         self.assertEqual(waits, [10])
         self.assertEqual(len(self.deliveries), 1)
+
+
+    def test_pause_task_keeps_queued_numbers_and_resume_continues(self):
+        task = self.runner.create(self.body())
+        paused = self.runner.pause(task["id"])
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["counts"], {"queued": 3})
+        restored = SmsTaskRunner(self.temp.name, lambda: self.devices, self.deliver,
+                                 self.stopping, max_workers=2)
+        self.assertEqual(restored.snapshot(task["id"])["status"], "paused")
+        resumed = restored.resume_paused(task["id"])
+        self.assertEqual(resumed["status"], "queued")
+        self.assertEqual(resumed["paused_devices"], [])
+        restored._run_job(task["id"])
+        self.assertEqual(restored.snapshot(task["id"])["counts"], {"sent_verified": 3})
+
+    def test_pause_running_task_stops_before_next_number(self):
+        def deliver(device, job, item, path):
+            self.deliver(device, job, item, path)
+            self.runner.pause(job["id"])
+            return "sent_verified"
+        self.runner.deliver = deliver
+        task = self.runner.create(self.body(numbers=["+15550000001", "+15550000002"],
+            devices={"phone-a": {"min": 1, "max": 1}}, concurrency=1))
+        self.runner._run_job(task["id"])
+        final = self.runner.snapshot(task["id"])
+        self.assertEqual(final["status"], "paused")
+        self.assertEqual(final["counts"], {"sent_verified": 1, "queued": 1})
+        self.assertEqual(len(self.deliveries), 1)
+
+    def test_resume_paused_keeps_failed_numbers_and_skips_uncertain(self):
+        task = self.runner.create(self.body())
+        job = self.runner.jobs[task["id"]]
+        first, second = job["items"][0], job["items"][1]
+        path = self.runner._write_unit(task["id"], first)
+        unit = json.loads(path.read_text(encoding="utf-8"))
+        unit["send_requested_at"] = "2026-11-22T12:00:00+00:00"
+        SmsTaskRunner.write_unit_status(path, unit, "send_requested")
+        first.update(status="uncertain", error="发送结果不明")
+        second.update(status="failed", error="network error")
+        self.runner.pause(task["id"])
+        result = self.runner.resume_paused(task["id"])
+        self.assertEqual(result["counts"], {"skipped": 1, "failed": 1, "queued": 1})
+        self.runner._run_job(task["id"])
+        final = self.runner.snapshot(task["id"])
+        self.assertEqual(final["status"], "completed_with_errors")
+        self.assertEqual(final["counts"], {"skipped": 1, "failed": 1, "sent_verified": 1})
+        self.assertEqual({row[1] for row in self.deliveries}, {self.body()["numbers"][2]})
+
+    def test_resume_paused_rejects_non_paused_task(self):
+        task = self.runner.create(self.body())
+        with self.assertRaisesRegex(ValueError, "已暂停"):
+            self.runner.resume_paused(task["id"])
+
+    def test_device_pause_stops_only_that_device_and_resume_continues(self):
+        import time
+        task = self.runner.create(self.body(
+            numbers=["+15550000001", "+15550000002", "+15550000003", "+15550000004"],
+            devices={"phone-a": {"min": 1, "max": 1}, "phone-b": {"min": 1, "max": 1}},
+            concurrency=2))
+        self.runner.pause_device(task["id"], "phone-a")
+        worker = threading.Thread(target=self.runner._run_job, args=(task["id"],))
+        worker.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if sum(1 for device, _, _ in self.deliveries if device == "phone-b") == 2:
+                break
+            time.sleep(.05)
+        snapshot = self.runner.snapshot(task["id"])
+        self.assertTrue(next(row for row in snapshot["device_progress"] if row["udid"] == "phone-a")["paused"])
+        self.runner.resume_device(task["id"], "phone-a")
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        final = self.runner.snapshot(task["id"])
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["counts"], {"sent_verified": 4})
+
+    def test_cancel_device_marks_its_queued_numbers_cancelled(self):
+        task = self.runner.create(self.body(
+            numbers=["+15550000001", "+15550000002", "+15550000003", "+15550000004"],
+            devices={"phone-a": {"min": 1, "max": 1}, "phone-b": {"min": 1, "max": 1}},
+            concurrency=2))
+        self.runner.cancel_device(task["id"], "phone-a")
+        self.runner._run_job(task["id"])
+        final = self.runner.snapshot(task["id"])
+        self.assertEqual(final["status"], "cancelled")
+        self.assertEqual(final["counts"], {"sent_verified": 2, "cancelled": 2})
+        self.assertEqual({row[0] for row in self.deliveries}, {"phone-b"})
+
+    def test_paused_task_survives_restart_with_device_pause(self):
+        task = self.runner.create(self.body())
+        self.runner.pause_device(task["id"], "phone-a")
+        self.runner.pause(task["id"])
+        restored = SmsTaskRunner(self.temp.name, lambda: self.devices, self.deliver,
+                                 self.stopping, max_workers=2)
+        snapshot = restored.snapshot(task["id"])
+        self.assertEqual(snapshot["status"], "paused")
+        device_rows = {row["udid"]: row for row in snapshot["device_progress"]}
+        self.assertTrue(device_rows["phone-a"]["paused"])
+        self.assertFalse(device_rows["phone-b"]["paused"])
+
+    def test_pause_device_rejects_unknown_device(self):
+        task = self.runner.create(self.body())
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            self.runner.pause_device(task["id"], "phone-z")
+
+    def test_cancel_paused_task_still_cancels(self):
+        task = self.runner.create(self.body())
+        self.runner.pause(task["id"])
+        cancelled = self.runner.cancel(task["id"])
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(cancelled["counts"], {"cancelled": 3})
+
+
+class DailyWindowSmsTaskTests(unittest.TestCase):
+    """Daily-window scheduling: lognormal pace, window epochs, per-hour guard."""
+
+    SCHEDULE = {"window_start": "06:00", "window_end": "13:00",
+                "interval_mean": 420, "sigma": 0.45, "per_hour": 10}
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.runner = SmsTaskRunner(self.temp.name, lambda: {"U1": {}, "U2": {}},
+                                    lambda *args, **kwargs: "sent_verified",
+                                    threading.Event(), max_workers=2)
+
+    def local_day_epoch(self, day, hhmm):
+        hour, minute = map(int, hhmm.split(":"))
+        return datetime.combine(day, datetime.strptime(hhmm, "%H:%M").time()).astimezone().timestamp()
+
+    def at_time(self, hour, minute=0, second=0):
+        local = datetime.now().astimezone()
+        target = datetime.combine(local.date(),
+                                  datetime.strptime(f"{hour:02d}:{minute:02d}", "%H:%M").time())
+        return target.astimezone().timestamp() + second
+
+    def job_for(self, schedule=None):
+        identifier = "a" * 32
+        self.runner.jobs[identifier] = {
+            "id": identifier, "version": 1, "name": "t", "created_at": _iso_now(),
+            "updated_at": _iso_now(), "start_mode": "daily_window", "start_at": None,
+            "due_at": time.time(), "timezone": None,
+            "schedule": schedule or self.SCHEDULE, "concurrency": 1,
+            "devices": [{"udid": "U1", "window_offset": None, "recent_sends": []}],
+            "texts": ["hi"], "status": "queued", "removed_duplicates": [],
+            "paused_devices": [], "cancelled_devices": [],
+            "items": [{"index": 0, "number": "+10000000001", "text": "hi", "task_id": identifier,
+                       "device": "U1", "status": "queued", "attempts": 0,
+                       "last_send_at": None, "error": None}],
+            "cancel_requested": False, "error": None}
+        return identifier
+
+    def test_validate_schedule(self):
+        from sms_tasks import _validate_schedule
+        ok = _validate_schedule({"schedule": self.SCHEDULE})
+        self.assertEqual((ok["interval_mean"], ok["sigma"], ok["per_hour"]), (420, 0.45, 10))
+        for bad, message in [
+            ({"window_start": "13:00", "window_end": "06:00"}, "end before start"),
+            ({"window_start": "6"}, "bad format"),
+            ({"interval_mean": 10}, "mean too small"),
+            ({"interval_mean": 7201}, "mean too big"),
+            ({"sigma": 2.0}, "sigma too big"),
+            ({"per_hour": 0}, "per hour zero"),
+            ({"per_hour": 61}, "per hour too big"),
+        ]:
+            with self.assertRaises(ValueError, msg=message):
+                _validate_schedule({"schedule": dict(self.SCHEDULE, **bad)})
+
+    def test_window_epochs(self):
+        now = time.time()
+        start, end, tomorrow = self.runner._window_epochs(self.SCHEDULE, now)
+        local = datetime.fromtimestamp(now).astimezone()
+        self.assertAlmostEqual(start, self.local_day_epoch(local.date(), "06:00"), delta=1)
+        self.assertAlmostEqual(end, self.local_day_epoch(local.date(), "13:00"), delta=1)
+        self.assertAlmostEqual(tomorrow, self.local_day_epoch(local.date() + timedelta(days=1), "06:00"), delta=1)
+        self.assertEqual(end - start, 7 * 3600)
+        self.assertEqual(tomorrow - start, 24 * 3600)
+
+    def test_device_due_outside_window(self):
+        identifier = self.job_for()
+        before = self.at_time(3, 0)
+        due = self.runner._device_due(identifier, "U1", before)
+        window_start, _, _ = self.runner._window_epochs(self.SCHEDULE, before)
+        self.assertLessEqual(window_start, due)
+        self.assertLessEqual(due, window_start + 300)
+        after = self.at_time(20, 0)
+        due = self.runner._device_due(identifier, "U1", after)
+        _, _, tomorrow = self.runner._window_epochs(self.SCHEDULE, after)
+        self.assertLessEqual(tomorrow, due)
+        self.assertLessEqual(due, tomorrow + 300)
+
+    def test_device_due_inside_window_no_history(self):
+        identifier = self.job_for()
+        due = self.runner._device_due(identifier, "U1", self.at_time(10, 0))
+        self.assertLessEqual(due, self.at_time(10, 0))
+
+    def test_rate_guard(self):
+        identifier = self.job_for()
+        now = self.at_time(10, 0)
+        row = self.runner.jobs[identifier]["devices"][0]
+        row["recent_sends"] = [now - 50 * 60 - i * 60 for i in range(10)]
+        due = self.runner._device_due(identifier, "U1", now)
+        self.assertAlmostEqual(due, row["recent_sends"][0] + 3600, delta=1)
+        row["recent_sends"] = row["recent_sends"][:9]
+        due = self.runner._device_due(identifier, "U1", now)
+        self.assertLessEqual(due, now)
+
+    def test_next_compose_outside_window_pushes_tomorrow(self):
+        identifier = self.job_for()
+        now = self.at_time(12, 50)
+        self.runner.jobs[identifier]["items"][0].update(status="sent_verified", next_compose_at=now + 2000)
+        due = self.runner._device_due(identifier, "U1", now)
+        _, _, tomorrow = self.runner._window_epochs(self.SCHEDULE, now)
+        self.assertLessEqual(tomorrow, due)
+        self.assertLessEqual(due, tomorrow + 300)
+
+    def test_lognormal_delay_stats(self):
+        samples = [self.runner._lognormal_delay(self.SCHEDULE) for _ in range(20000)]
+        self.assertTrue(all(sample >= 1 for sample in samples))
+        mean = statistics.mean(samples)
+        self.assertLessEqual(400, mean)
+        self.assertLessEqual(mean, 440)
+        p90 = sorted(samples)[int(len(samples) * 0.9)]
+        self.assertLessEqual(180, p90)
+        self.assertLessEqual(p90, 800)
+
+    def test_create_daily_window(self):
+        body = {"name": "窗口任务", "numbers": ["+10000000001", "+10000000002"], "texts": ["hi"],
+                "devices": {"U1": {}, "U2": {}}, "concurrency": 1, "startMode": "daily_window",
+                "startAt": None, "timezone": None, "schedule": self.SCHEDULE}
+        snapshot = self.runner.create(body)
+        self.assertEqual(snapshot["status"], "queued")
+        self.assertEqual(snapshot["schedule"], self.SCHEDULE)
+        self.assertEqual({row["udid"] for row in snapshot["devices"]}, {"U1", "U2"})
+        self.assertTrue(all("recent_sends" not in row for row in snapshot["devices"]))
+        self.assertNotIn("window_offset", snapshot["devices"][0])
+        for mode in ("immediate", "scheduled"):
+            bad = dict(body, startMode=mode)
+            if mode == "scheduled":
+                bad["startAt"] = (datetime.now().astimezone() + timedelta(hours=1)).isoformat()
+            with self.assertRaisesRegex(ValueError, "窗口参数"):
+                self.runner.create(bad)
 
 
 if __name__ == "__main__":

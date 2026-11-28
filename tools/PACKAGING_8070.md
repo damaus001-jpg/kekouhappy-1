@@ -1,8 +1,8 @@
 # 8070 Windows 安装包
 
-当前源码版本为 **v0.1.37**（本版尚未打包；最新安装包为 v0.1.36，本机 D 盘已热更新 v0.1.37 源码）。v0.1.37 新增：内置“设备掉线防护”PowerShell 脚本 `iphone_batch/usb_stability.ps1`（关闭 USB 选择性挂起、USB 3 链路电源管理、PCIe 链接状态电源管理，并动态禁用本机所有 USB 集线器的选择性挂起；运行时逐步中文说明）与工作台 i 弹窗入口（“防止设备掉线（USB 省电修复）”按钮 + 后端 `/api/usb-stability/run` 提权启动）。后续构建应核对根目录 VERSION，必须使用全新 stage 和 `--host-only`。画面 30 秒超时仍未解决。
+当前源码版本为 **v0.1.38**（本版尚未打包；最新安装包为 v0.1.36，本机 D 盘已热更新 v0.1.38 合并源码）。v0.1.38 新增：短信任务任务级/设备级暂停与继续（全部暂停/全部开始/全部取消、本机暂停/本机开始/本机取消，暂停状态重启保持，任务列表 3 秒刷新改为原位更新保持滚动与筛选）；新建短信“每日窗口”模式（任务级对数正态发送间隔 `interval_mean`/`sigma` 与每小时护栏，旧均匀间隔路径不变）；短信列表页识别改为底部固定工具条判定并失败自动重试（不再回退顶部标题全量扫描，失败报错附带底部元素快照）；USB 防护脚本路径修复与窗口文案精简（已实机验收）。后续构建应核对根目录 VERSION，必须使用全新 stage 和 `--host-only`。画面 30 秒超时仍未解决。
 
-安装器名称为“皮卡丘手机工作台 / Pikachu Phone Workbench”，启动时选择简体中文或 English，固定近黑底加 `#FF70B6` 粉色。资源位于 `tools/installer_8070/assets/`。安装身份、注册表发现和控制协议保持不变，新安装默认 `Programs/PikachuPhoneWorkbench`。输出为 `releases/皮卡丘手机工作台-<版本>-安装.exe`。用户于 2026-11-25 指定：`releases/` 只保留当前交付安装包及配套 `.sha256`/`.json`，旧安装包经用户确认后删除，回退依靠 Git 历史重新构建。工作台主题桥协议见 [接入协议](../PIKACHU_8070_CONTROL_PROTOCOL.md)。当前源码及本次目标安装包版本为 **v0.1.36**；上一版正式包为 v0.1.35。
+安装器名称为“皮卡丘手机工作台 / Pikachu Phone Workbench”，启动时选择简体中文或 English，固定近黑底加 `#FF70B6` 粉色。资源位于 `tools/installer_8070/assets/`。安装身份、注册表发现和控制协议保持不变，新安装默认 `Programs/PikachuPhoneWorkbench`。输出为 `releases/皮卡丘手机工作台-<版本>-安装.exe`。用户于 2026-11-25 指定：`releases/` 只保留当前交付安装包及配套 `.sha256`/`.json`，旧安装包经用户确认后删除，回退依靠 Git 历史重新构建。工作台主题桥协议见 [接入协议](../PIKACHU_8070_CONTROL_PROTOCOL.md)。当前源码及本次目标安装包版本为 **v0.1.38**；上一版正式包为 v0.1.36。
 
 本次 v0.1.36 纳入触控诊断日志、短信通知横幅只读工作进程复用、SpringBoard 信息 App 未读角标读取，以及短信任务界面和调度修订。角标通过 AX 从 SpringBoard 末端向上最多读取 6 个元素；正式元素遍览关闭屏幕高亮。仍需用户进行真实设备验收，当前设备画面持续 30 秒超时仍未解决。目标：Windows 10/11 x64，无需目标电脑预装 Python、Node 或 Git；需使用已接入后台控制协议的皮卡丘客户端。8070 与平级 VNC 项目使用不同 AppId 和目录。
 
@@ -10,7 +10,7 @@
 
 ## 打包前强制检查
 
-先确认交付范围与目标构建：本次 8070 后台专用包目标为 v0.1.36。皮卡丘宿主负责菜单、IPC 和启动/关闭；8070 提供后台、网页和 `host_control.py` 协议。宿主的源码或安装包不会因重打 8070 包而更新，反之亦然。皮卡丘宿主源码变更需要进入皮卡丘自己的构建；8070 控制器或网页变更需要进入 8070 包。联动网页主题桥只用于皮卡丘内嵌的 `http://127.0.0.1:8070/` 顶层页面。
+先确认交付范围与目标构建：本次 8070 后台专用包目标为 v0.1.38。皮卡丘宿主负责菜单、IPC 和启动/关闭；8070 提供后台、网页和 `host_control.py` 协议。宿主的源码或安装包不会因重打 8070 包而更新，反之亦然。皮卡丘宿主源码变更需要进入皮卡丘自己的构建；8070 控制器或网页变更需要进入 8070 包。联动网页主题桥只用于皮卡丘内嵌的 `http://127.0.0.1:8070/` 顶层页面。
 
 1. **确认版本和工作树范围。** 核对根目录 `VERSION`、目标文件名、当前分支、所有已修改/未跟踪文件及用户数据边界。构建器会用 `git ls-files iphone_batch` 取得文件名，再从当前工作树复制已跟踪文件；未跟踪源码需显式列入白名单。本版白名单包括 `message_icon_badge.py`、`unread_badge.py`、`notification_worker.py`、`touch_diagnostics.py` 和 `web/touch_diagnostics.js`。其他未跟踪源码不会自动打包。打包清单必须逐项确认新增源码已纳入，且测试、`.device-data`、账号、配对和密钥没有进入载荷。
 2. **使用全新 stage。** 默认构建创建带时间戳的新 stage。禁止对旧 `--repack-stage` 目录做正式交付：复用 stage 不重新复制应用源码，可能把旧 controller/dashboard 与新文档或新版本混在一起。只有明确的纯安装器资源迭代、确认载荷源码完全不变时才允许复用；重打前对照 stage 与当前源码文件哈希。不要手工覆盖已安装目录来代替正式构建。
@@ -31,8 +31,8 @@
 
 ```powershell
 .venv\Scripts\python.exe tools/build_8070_installer.py --host-only
-.venv\Scripts\python.exe tools/check_8070_installer.py "releases/皮卡丘手机工作台-0.1.36-安装.exe" --language chinesesimp
-.venv\Scripts\python.exe tools/check_8070_installer.py "releases/皮卡丘手机工作台-0.1.36-安装.exe" --language english
+.venv\Scripts\python.exe tools/check_8070_installer.py "releases/皮卡丘手机工作台-0.1.38-安装.exe" --language chinesesimp
+.venv\Scripts\python.exe tools/check_8070_installer.py "releases/皮卡丘手机工作台-0.1.38-安装.exe" --language english
 ```
 
 新模式无 Electron、独立启动器、桌面或开始菜单启停入口。安装器将实际路径、版本和控制协议写入当前用户 64 位注册表；卸载清理登记。升级时清理固定的旧客户端程序目录及快捷方式，不清理业务数据。皮卡丘通过三种固定 JSON/stdin 命令控制后台，安装模式下直接启动 dashboard.py 或无授权启停被拒绝。具体约定见 [接入协议](../PIKACHU_8070_CONTROL_PROTOCOL.md)。注册表验证使用隔离测试目录临时登记，结束后卸载；不覆盖已有同 AppId 的安装。

@@ -1016,47 +1016,70 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
  }
  function captureDevices(){
   for(const row of get('devices').querySelectorAll('[data-device]')){
+   const previous=devices[row.dataset.device]||{};
    devices[row.dataset.device]={selected:row.querySelector('input[type=checkbox]').checked,
-    min:Number(row.querySelector('[data-min]').value),max:Number(row.querySelector('[data-max]').value)};
+    min:Number(row.querySelector('[data-min]')?.value??previous.min??15),
+    max:Number(row.querySelector('[data-max]')?.value??previous.max??25)};
   }
  }
+ function windowMode(){return form.querySelector('[name=new-sms-start-mode]:checked').value==='daily_window';}
  function saveLocalDraft(){
   captureDevices();
   const currentDevices=Object.fromEntries(Object.entries(devices).filter(([id])=>latest.some(device=>device.udid===id)));
   const draft={version:1,name:get('name').value,imported,texts:texts(),devices:currentDevices,
    concurrency:Number(get('concurrency').value),startMode:form.querySelector('[name=new-sms-start-mode]:checked').value,
-   startLocal:get('start-at').value,savedAt:new Date().toISOString(),status:'draft'};
+   startLocal:get('start-at').value,schedule:{windowStart:get('window-start').value,windowEnd:get('window-end').value,
+    intervalMean:Number(get('interval-mean').value),sigma:Number(get('sigma').value),perHour:Number(get('per-hour').value)},
+   savedAt:new Date().toISOString(),status:'draft'};
   try{localStorage.setItem(storageKey,JSON.stringify(draft));}catch{}
  }
  function scheduleLocalDraftSave(){clearTimeout(saveTimer);saveTimer=setTimeout(saveLocalDraft,250);}
  function renderDevices(){
   const list=get('devices');list.replaceChildren();
   if(!latest.length){const hint=document.createElement('p');hint.className='new-sms-hint muted';hint.textContent='尚未发现设备，连接手机后重新打开此弹窗。';list.append(hint);return;}
+  const wm=windowMode();
+  document.getElementById('new-sms-device-heading').classList.toggle('window-mode',wm);
   latest.map((device,index)=>({device,index,label:deviceLabel(device,index)}))
    .sort((a,b)=>String(a.label.number).localeCompare(String(b.label.number),undefined,{numeric:true}))
    .forEach(({device,label})=>{
     const settings=devices[device.udid]||{selected:device.udid===active&&device.ready===true,min:15,max:25};
     const blocked=device.readonly||device.enabled===false;
     const row=document.createElement('div');row.className='new-sms-device-row';row.dataset.device=device.udid;row.dataset.ready=String(device.ready===true);
+    if(wm)row.classList.add('window-mode');
     const title=document.createElement('label'),check=document.createElement('input');check.type='checkbox';check.checked=!!settings.selected&&!blocked;check.disabled=!!blocked;
     const name=document.createElement('span');name.textContent='设备 '+label.number;
     title.append(check,name);
     if(blocked||!device.ready){const note=document.createElement('small');note.textContent=blocked?'不可用':'待连接';title.append(note);}
     row.append(title);
-    for(const field of ['min','max']){
-     const input=document.createElement('input');input.type='number';input.min='1';input.max='86400';input.value=String(Number.isFinite(settings[field])?settings[field]:15);
-     input.setAttribute('data-'+field,'');input.setAttribute('aria-label','设备 '+label.number+(field==='min'?' 最小间隔秒数':' 最大间隔秒数'));input.disabled=!!blocked;row.append(input);
+    if(!wm){
+     for(const field of ['min','max']){
+      const input=document.createElement('input');input.type='number';input.min='1';input.max='86400';input.value=String(Number.isFinite(settings[field])?settings[field]:15);
+      input.setAttribute('data-'+field,'');input.setAttribute('aria-label','设备 '+label.number+(field==='min'?' 最小间隔秒数':' 最大间隔秒数'));input.disabled=!!blocked;row.append(input);
+     }
     }
     list.append(row);
    });
  }
- const updateTiming=()=>{const scheduled=form.querySelector('[name=new-sms-start-mode]:checked').value==='scheduled';get('start-at').disabled=!scheduled;get('submit').textContent=scheduled?'保存定时发送':'立即发送';};
+ const updateTiming=()=>{
+  const mode=form.querySelector('[name=new-sms-start-mode]:checked').value;
+  const scheduled=mode==='scheduled',windowed=mode==='daily_window';
+  get('start-at').disabled=!scheduled;
+  get('window-fields').hidden=!windowed;
+  get('window-pace').hidden=!windowed;
+  get('default-interval').hidden=windowed;
+  document.getElementById('new-sms-device-hint').textContent=windowed
+   ?'每日窗口模式下忽略上方间隔，按任务级平均间隔与 σ 计算，各台独立计时。'
+   :'从本条发送动作起，等待该设备下一次新建；等待期间其他设备继续运行。最小值与最大值相同即为固定间隔。';
+  get('submit').textContent=scheduled?'保存定时发送':windowed?'保存每日窗口任务':'立即发送';
+  renderDevices();
+ };
  const terminal=new Set(['completed','completed_with_errors','failed','uncertain','cancelled']);
- const activeSet=new Set(['running','waiting_for_device','queued','scheduled']);
- const stateLabels={running:'正在发送',waiting_for_device:'等待设备',queued:'即将进行',scheduled:'即将进行',completed:'已完成',completed_with_errors:'部分完成',failed:'失败',uncertain:'待核对',cancelled:'已取消'};
- const itemStateLabels={sent_verified:'已确认发送',sending:'发送中',queued:'未发送',failed:'发送失败',skipped:'结果不明已跳过',cancelled:'已取消'};
+ const activeSet=new Set(['running','waiting_for_device','queued','scheduled','paused']);
+ const stateLabels={running:'正在发送',waiting_for_device:'等待设备',queued:'即将进行',scheduled:'即将进行',paused:'已暂停',completed:'已完成',completed_with_errors:'部分完成',failed:'失败',uncertain:'待核对',cancelled:'已取消'};
+ const itemStateLabels={sent_verified:'已确认发送',sending:'发送中',queued:'未发送',failed:'发送失败',skipped:'结果不明已跳过',cancelled:'已取消',uncertain:'结果不明'};
  const taskListDialog=document.getElementById('sms-task-list-dialog');
  const expandedTasks=new Set(),taskDetails=new Map();
+ const taskDetailFilters=new Map();
  let listTimer=0,listFetching=false;
  document.getElementById('sms-task-list-open').addEventListener('click',async()=>{
   taskListDialog.showModal();await refreshTaskList();
@@ -1100,10 +1123,51 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
    line.append(' ',exp);wrap.append(line);
   }
   const deviceRow=document.createElement('div');deviceRow.className='task-detail-devices';
-  for(const device of task.device_progress||[]){
-   const cell=document.createElement('span');cell.className='task-detail-device';
-   cell.textContent=`${deviceName(device.udid)}：${device.sent}/${device.total} 已发 · 失败 ${device.failed} · 剩余 ${device.remaining}`;
-   deviceRow.append(cell);
+  const deviceNumber=udid=>{
+   const index=latest.findIndex(device=>device.udid===udid);
+   return index>=0?String(deviceLabel(latest[index],index).number):udid.slice(-4);
+  };
+  const deviceRows=[...(task.device_progress||[])].sort((a,b)=>
+   deviceNumber(a.udid).localeCompare(deviceNumber(b.udid),undefined,{numeric:true}));
+  const deviceControls=activeSet.has(task.status)&&task.status!=='paused';
+  for(const device of deviceRows){
+   const row=document.createElement('div');row.className='task-detail-device';
+   const info=document.createElement('span');
+   info.textContent=`${deviceName(device.udid)}：${device.sent}/${device.total} 已发 · 失败 ${device.failed} · 剩余 ${device.remaining}`;
+   if(device.paused)info.textContent+=' · 已暂停';
+   if(device.cancelled)info.textContent+=' · 已取消';
+   row.append(info);
+   if(deviceControls){
+    if(device.paused){
+     const startOne=document.createElement('button');startOne.type='button';startOne.className='secondary';startOne.textContent='本机开始';
+     startOne.addEventListener('click',async()=>{
+      startOne.disabled=true;
+      try{await deviceRequest('/api/sms-tasks/'+encodeURIComponent(task.id)+'/resume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({device:device.udid})},10000);notice('已开始此台。');void refreshTaskList();}
+      catch(error){notice('未能开始此台：'+error.message);}
+      finally{startOne.disabled=false;}
+     });
+     row.append(startOne);
+    }else if(!device.cancelled){
+     const pauseOne=document.createElement('button');pauseOne.type='button';pauseOne.className='secondary';pauseOne.textContent='本机暂停';
+     pauseOne.addEventListener('click',async()=>{
+      if(!confirm('确定暂停此台？正在发送的单条短信会先完成，此台排队号码保留。'))return;
+      pauseOne.disabled=true;
+      try{await deviceRequest('/api/sms-tasks/'+encodeURIComponent(task.id)+'/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({device:device.udid})},8000);notice('已请求暂停此台。');void refreshTaskList();}
+      catch(error){notice('暂停此台失败：'+error.message);}
+      finally{pauseOne.disabled=false;}
+     });
+     const cancelOne=document.createElement('button');cancelOne.type='button';cancelOne.className='secondary';cancelOne.textContent='本机取消';
+     cancelOne.addEventListener('click',async()=>{
+      if(!confirm('确定取消此台的剩余号码？正在发送的单条短信会先完成，此台排队号码不再发送。'))return;
+      cancelOne.disabled=true;
+      try{await deviceRequest('/api/sms-tasks/'+encodeURIComponent(task.id)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({device:device.udid})},8000);notice('已取消此台剩余号码。');void refreshTaskList();}
+      catch(error){notice('取消此台失败：'+error.message);}
+      finally{cancelOne.disabled=false;}
+     });
+     row.append(pauseOne,cancelOne);
+    }
+   }
+   deviceRow.append(row);
   }
   wrap.append(deviceRow);
   const filter=document.createElement('select');filter.className='task-detail-filter';
@@ -1123,12 +1187,15 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
     const num=document.createElement('td');num.textContent=item.number||'';tr.append(num);
     const dev=document.createElement('td');dev.textContent=deviceName(item.device);tr.append(dev);
     const st=document.createElement('td');st.textContent=itemStateLabels[item.status]||item.status||'';tr.append(st);
-    const info=document.createElement('td');info.textContent=item.error||item.last_send_at||'';tr.append(info);
+    const info=document.createElement('td');info.textContent=item.error||item.last_send_at||
+     (item.phase==='waiting_window'?(item.next_compose_at?'等待每日窗口，预计 '+new Date(item.next_compose_at*1000).toLocaleString():'等待每日窗口'):'');tr.append(info);
     tbody.append(tr);
    }
   };
-  filter.addEventListener('change',()=>renderRows(filter.value));
-  renderRows('all');
+  filter.addEventListener('change',()=>{taskDetailFilters.set(task.id,filter.value);renderRows(filter.value);});
+  const savedFilter=taskDetailFilters.get(task.id)||'all';
+  filter.value=savedFilter;
+  renderRows(savedFilter);
   table.append(tbody);wrap.append(filter,table);
   const actions=document.createElement('div');actions.className='task-detail-actions';
   const exportUnsent=document.createElement('button');exportUnsent.type='button';exportUnsent.className='secondary';
@@ -1140,9 +1207,29 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
   exportFailed.addEventListener('click',()=>downloadNumbers(`失败手机号_${task.date}_${task.id.slice(0,8)}.txt`,taskFailedNumbers(task)));
   actions.append(exportFailed);
   if(activeSet.has(task.status)){
-   const cancel=document.createElement('button');cancel.type='button';cancel.textContent='取消任务';
+   if(task.status!=='paused'){
+    const pauseAll=document.createElement('button');pauseAll.type='button';pauseAll.textContent='全部暂停';
+    pauseAll.addEventListener('click',async()=>{
+     if(!confirm('确定暂停整个任务？正在发送的单条短信会先完成，排队号码保留，可随时开始。'))return;
+     pauseAll.disabled=true;
+     try{await deviceRequest('/api/sms-tasks/'+encodeURIComponent(task.id)+'/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},8000);notice('已请求暂停；正在发送的单条会先完成。');void refreshTaskList();}
+     catch(error){notice('暂停失败：'+error.message);}
+     finally{pauseAll.disabled=false;}
+    });
+    actions.append(pauseAll);
+   }else{
+    const startAll=document.createElement('button');startAll.type='button';startAll.textContent='全部开始';
+    startAll.addEventListener('click',async()=>{
+     startAll.disabled=true;
+     try{await deviceRequest('/api/sms-tasks/'+encodeURIComponent(task.id)+'/resume',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},10000);notice('已开始，请在任务列表查看进度。');void refreshTaskList();}
+     catch(error){notice('未能开始：'+error.message);}
+     finally{startAll.disabled=false;}
+    });
+    actions.append(startAll);
+   }
+   const cancel=document.createElement('button');cancel.type='button';cancel.textContent='全部取消';
    cancel.addEventListener('click',async()=>{
-    if(!confirm('确定取消此任务？正在发送的单条短信会先完成，排队号码不再发送。'))return;
+    if(!confirm('确定取消整个任务？正在发送的单条短信会先完成，排队号码不再发送。'))return;
     cancel.disabled=true;
     try{await deviceRequest('/api/sms-tasks/'+encodeURIComponent(task.id)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},8000);notice('已请求取消；正在发送的单条会先完成，不会自动重发。');void refreshTaskList();}
     catch(error){notice('取消失败：'+error.message);}
@@ -1167,46 +1254,84 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
  }
  async function refreshTaskList(){
   if(listFetching)return;listFetching=true;
-  const body=document.getElementById('sms-task-list-body'),empty=document.getElementById('sms-task-list-empty');body.replaceChildren();
+  const body=document.getElementById('sms-task-list-body'),empty=document.getElementById('sms-task-list-empty');
+  const wrap=taskListDialog.querySelector('.sms-task-table-wrap');
+  const scrollTop=wrap?wrap.scrollTop:0;
   try{
    for(const id of expandedTasks){
     try{taskDetails.set(id,await deviceRequest('/api/sms-tasks?id='+encodeURIComponent(id),{cache:'no-store'},8000));}
     catch(error){taskDetails.set(id,{read_error:'无法读取任务详情：'+error.message});}
    }
    const result=await deviceRequest('/api/sms-tasks/daily',{cache:'no-store'},10000);
+   const rows=new Map();
+   for(const row of body.querySelectorAll('tr[data-task-id]'))rows.set(row.dataset.taskId,row);
+   const expandRows=new Map();
+   for(const row of body.querySelectorAll('tr.task-expand-row[data-expand-for]'))expandRows.set(row.dataset.expandFor,row);
+   const seen=new Set(),ordered=[];
    for(const task of result.tasks){
+    seen.add(task.id);
     const unsent=Math.max(0,(task.total||0)-(task.sent||0)-(task.failed||0));
-    const row=document.createElement('tr');row.dataset.taskId=task.id;row.dataset.active=String(activeSet.has(task.status));
-    const date=document.createElement('td');date.textContent=task.date;row.append(date);
-    const st=document.createElement('td');st.textContent=task.name+' · '+(stateLabels[task.status]||task.status)+(task.status==='scheduled'?' · '+new Date(task.due_at*1000).toLocaleTimeString():'');row.append(st);
-    for(const key of ['sent','failed']){const cell=document.createElement('td');cell.textContent=String(task[key]);row.append(cell);}
-    const unsentCell=document.createElement('td');unsentCell.textContent=String(unsent);row.append(unsentCell);
-    const action=document.createElement('td');
-    const toggle=document.createElement('button');toggle.type='button';toggle.className='secondary';toggle.textContent=expandedTasks.has(task.id)?'收起':'展开';
-    action.append(toggle);row.append(action);
-    row.addEventListener('click',event=>{if(event.target!==toggle)toggle.click();});
-    toggle.addEventListener('click',()=>{
-     if(expandedTasks.has(task.id)){expandedTasks.delete(task.id);taskDetails.delete(task.id);}
-     else expandedTasks.add(task.id);
-     void refreshTaskList();
-    });
-    body.append(row);
+    let row=rows.get(task.id);
+    if(!row){
+     row=document.createElement('tr');row.dataset.taskId=task.id;
+     const date=document.createElement('td');row.append(date);
+     const st=document.createElement('td');row.append(st);
+     const sentCell=document.createElement('td');row.append(sentCell);
+     const failedCell=document.createElement('td');row.append(failedCell);
+     const unsentCell=document.createElement('td');row.append(unsentCell);
+     const action=document.createElement('td');
+     const toggle=document.createElement('button');toggle.type='button';toggle.className='secondary';
+     action.append(toggle);row.append(action);
+     row.addEventListener('click',event=>{if(event.target!==toggle)toggle.click();});
+     toggle.addEventListener('click',()=>{
+      if(expandedTasks.has(task.id)){expandedTasks.delete(task.id);taskDetails.delete(task.id);}
+      else expandedTasks.add(task.id);
+      void refreshTaskList();
+     });
+    }
+    row.dataset.active=String(activeSet.has(task.status));
+    row.cells[0].textContent=task.date;
+    row.cells[1].textContent=task.name+' · '+(stateLabels[task.status]||task.status)
+     +(task.schedule?` · 每日 ${task.schedule.window_start}–${task.schedule.window_end} · 每台≤${task.schedule.per_hour}条/时`:'')
+     +(task.status==='scheduled'?' · '+new Date(task.due_at*1000).toLocaleTimeString():'');
+    row.cells[2].textContent=String(task.sent);
+    row.cells[3].textContent=String(task.failed);
+    row.cells[4].textContent=String(unsent);
+    row.cells[5].querySelector('button').textContent=expandedTasks.has(task.id)?'收起':'展开';
+    ordered.push(row);
     if(expandedTasks.has(task.id)){
-     const expandRow=document.createElement('tr');expandRow.className='task-expand-row';
-     const cell=document.createElement('td');cell.colSpan=6;
+     let expandRow=expandRows.get(task.id);
+     if(!expandRow){
+      expandRow=document.createElement('tr');expandRow.className='task-expand-row';expandRow.dataset.expandFor=task.id;
+      const cell=document.createElement('td');cell.colSpan=6;expandRow.append(cell);
+     }
+     const cell=expandRow.cells[0];
      const detail=taskDetails.get(task.id);
-     if(detail&&!detail.read_error)renderTaskDetail(detail,cell);
-     else cell.textContent=(detail&&detail.read_error)||'正在读取任务详情…';
-     expandRow.append(cell);body.append(expandRow);
+     if(detail&&!detail.read_error){
+      const key=JSON.stringify(detail);
+      if(expandRow.dataset.detailKey!==key){
+       renderTaskDetail(detail,cell);
+       expandRow.dataset.detailKey=key;
+      }
+     }else{
+      cell.textContent=(detail&&detail.read_error)||'正在读取任务详情…';
+      expandRow.dataset.detailKey='';
+     }
+     ordered.push(expandRow);
     }
    }
+   for(const row of ordered)body.append(row);
+   for(const [id,row] of rows)if(!seen.has(id))row.remove();
+   for(const [id,row] of expandRows)if(!seen.has(id))row.remove();
    empty.hidden=result.tasks.length>0;
+   if(wrap)wrap.scrollTop=scrollTop;
   }catch(error){empty.hidden=false;empty.textContent='任务列表暂不可用：'+error.message;}
   finally{listFetching=false;}
  }
  function open(){
   let draft=null;try{draft=JSON.parse(localStorage.getItem(storageKey)||'null');}catch{}
   imported=null;devices={};get('texts').value='';get('min').value='15';get('max').value='25';get('concurrency').value='2';
+  get('window-start').value='06:00';get('window-end').value='13:00';get('interval-mean').value='7';get('sigma').value='0.45';get('per-hour').value='10';
   const now=new Date(),tomorrow=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1,6),z=n=>String(n).padStart(2,'0');
   get('name').value='短信任务 '+now.getFullYear()+'-'+z(now.getMonth()+1)+'-'+z(now.getDate())+'-'+z(now.getHours())+'-'+z(now.getMinutes());
   get('start-at').value=tomorrow.getFullYear()+'-'+z(tomorrow.getMonth()+1)+'-'+z(tomorrow.getDate())+'T06:00';
@@ -1217,8 +1342,15 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
    get('name').value=draft.name||get('name').value;
    get('texts').value=Array.isArray(draft.texts)?draft.texts.join('\n'):'';
    get('concurrency').value=String(Math.min(3,draft.concurrency||2));
-   if(draft.startMode==='scheduled')form.querySelector('[name=new-sms-start-mode][value=scheduled]').checked=true;
+   if(draft.startMode==='scheduled'||draft.startMode==='daily_window')form.querySelector('[name=new-sms-start-mode][value='+draft.startMode+']').checked=true;
    if(draft.startLocal)get('start-at').value=draft.startLocal;
+   if(draft.schedule&&typeof draft.schedule==='object'){
+    if(draft.schedule.windowStart)get('window-start').value=draft.schedule.windowStart;
+    if(draft.schedule.windowEnd)get('window-end').value=draft.schedule.windowEnd;
+    if(Number.isFinite(draft.schedule.intervalMean))get('interval-mean').value=String(draft.schedule.intervalMean);
+    if(Number.isFinite(draft.schedule.sigma))get('sigma').value=String(draft.schedule.sigma);
+    if(Number.isFinite(draft.schedule.perHour))get('per-hour').value=String(draft.schedule.perHour);
+   }
   }
   fileRevision++;get('file').value='';showImport();renderDevices();updateTiming();
   get('text-count').textContent=texts().length+' 条';
@@ -1231,6 +1363,7 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
   imported=null;devices={};fileRevision++;get('file').value='';
   get('texts').value='';get('name').value='';get('min').value='15';get('max').value='25';get('concurrency').value='2';
   get('start-at').value='';form.querySelector('[name=new-sms-start-mode][value=immediate]').checked=true;
+  get('window-start').value='06:00';get('window-end').value='13:00';get('interval-mean').value='7';get('sigma').value='0.45';get('per-hour').value='10';
   try{localStorage.removeItem(storageKey);}catch{}
   showImport();renderDevices();updateTiming();
   get('text-count').textContent='0 条';
@@ -1278,20 +1411,30 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
   if(imported.invalid.length){status('TXT 存在无效行，请修正后重新导入；任务未创建。',true);return;}
   const library=texts();if(!library.length||library.some(text=>text.length>6000)){status('文本库至少需要一条正文，每条不超过 6000 字。',true);return;}
   if(!selected.length){status('请至少勾选一台参与设备。',true);return;}
-  if(selected.some(([,value])=>!Number.isInteger(value.min)||!Number.isInteger(value.max)||value.min<1||value.max<value.min||value.max>86400)){status('请检查勾选设备的间隔：1–86400 秒，最大值不能小于最小值。',true);return;}
+  if(!windowMode()&&selected.some(([,value])=>!Number.isInteger(value.min)||!Number.isInteger(value.max)||value.min<1||value.max<value.min||value.max>86400)){status('请检查勾选设备的间隔：1–86400 秒，最大值不能小于最小值。',true);return;}
   const concurrency=Number(get('concurrency').value);if(!Number.isInteger(concurrency)||concurrency<1||concurrency>3||concurrency>selected.length){status('在途自动发送同时最多 3 台，且不能超过所选设备数。',true);return;}
   const startMode=form.querySelector('[name=new-sms-start-mode]:checked').value,startLocal=get('start-at').value;
   if(startMode==='scheduled'&&(!startLocal||!Number.isFinite(new Date(startLocal).getTime())||new Date(startLocal).getTime()<=Date.now())){status('请选择未来的定时开始日期和时间。',true);return;}
   if(startMode==='immediate'&&selected.some(([id])=>!ready.has(id))){status('立即发送所选设备必须已就绪；设备恢复画面后重试，或改为定时发送。',true);return;}
+  let schedule=null;
+  if(startMode==='daily_window'){
+   const windowStart=get('window-start').value,windowEnd=get('window-end').value;
+   if(!windowStart||!windowEnd||windowStart>=windowEnd){status('请设置有效的每日窗口：结束时间必须晚于开始时间。',true);return;}
+   const intervalMean=Number(get('interval-mean').value),perHour=Number(get('per-hour').value),sigma=Number(get('sigma').value);
+   if(!Number.isInteger(intervalMean)||intervalMean<1||intervalMean>120){status('平均间隔须为 1–120 分钟。',true);return;}
+   if(![0.35,0.45,0.60].includes(sigma)){status('间隔波动 σ 档位无效。',true);return;}
+   if(!Number.isInteger(perHour)||perHour<1||perHour>60){status('每小时上限须为 1–60 条。',true);return;}
+   schedule={windowStart,windowEnd,intervalMean:intervalMean*60,sigma,perHour};
+  }
   const taskDevices=Object.fromEntries(selected.map(([id,value])=>[id,{min:value.min,max:value.max}]));
   const payload={name:get('name').value.trim(),numbers:imported.numbers,texts:library,devices:taskDevices,concurrency,startMode,
-   startAt:startMode==='scheduled'?new Date(startLocal).toISOString():null,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone};
-  inflight=true;get('submit').disabled=true;get('submit').setAttribute('aria-busy','true');status(startMode==='scheduled'?'正在保存定时发送任务…':'正在创建立即发送任务…');
+   startAt:startMode==='scheduled'?new Date(startLocal).toISOString():null,schedule,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone};
+  inflight=true;get('submit').disabled=true;get('submit').setAttribute('aria-busy','true');status(startMode==='scheduled'?'正在保存定时发送任务…':startMode==='daily_window'?'正在保存每日窗口任务…':'正在创建立即发送任务…');
   try{
    const task=await deviceRequest('/api/sms-tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)},20000);
    const removed=(task.removed_duplicates||[]).length;
    resetForm();dialog.close();
-   notice((startMode==='scheduled'?'定时发送任务已保存；到时会自动执行。':'立即发送任务已创建，后台开始执行。')+
+   notice((startMode==='scheduled'?'定时发送任务已保存；到时会自动执行。':startMode==='daily_window'?'每日窗口任务已保存；只在所选时段发送，未发完次日继续。':'立即发送任务已创建，后台开始执行。')+
     (removed?` 已自动剔除 ${removed} 个今天已发送过的号码（未重复发送）。`:'')+'请在任务列表查看进度。');
   }catch(error){status('任务未创建：'+error.message,true);}
   finally{inflight=false;get('submit').disabled=false;get('submit').removeAttribute('aria-busy');}

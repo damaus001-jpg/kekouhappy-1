@@ -1,9 +1,6 @@
-﻿# 手机群控 · 设备掉线防护（USB 省电修复）
-# 目的：多台 iPhone 同时接入时，Windows 的 USB 省电设置会在设备空闲时
-#       挂起 USB 端口，恢复失败会导致手机掉线、端口重置失败。本脚本关闭
-#       这些省电设置，减少所有设备掉线的可能。
-# 影响：只修改系统 USB 电源设置，不删除任何数据、不修改手机。
-#       完成后建议重启电脑，使设置完全生效。
+﻿# 设备掉线防护（USB 省电修复）
+# 关闭 Windows 的 USB/PCIe 省电设置，减少多台 iPhone 空闲时掉线的可能。
+# 完成后建议重启电脑，使设置完全生效。
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host '需要管理员权限，正在请求提权（请在弹窗中点“是”）…'
@@ -13,18 +10,8 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 
 Write-Host ''
 Write-Host '=================================================='
-Write-Host '  手机群控 · 设备掉线防护（USB 省电修复）'
+Write-Host '  设备掉线防护（USB 省电修复）'
 Write-Host '=================================================='
-Write-Host '正在做什么：'
-Write-Host '  1. 关闭电源计划中的“USB 选择性挂起”（交流+直流）；'
-Write-Host '  2. 关闭电源计划中的“USB 3 链路电源管理”；'
-Write-Host '  3. 关闭电源计划中的“PCI Express 链接状态电源管理”；'
-Write-Host '  4. 禁用本机所有 USB 集线器的选择性挂起。'
-Write-Host ''
-Write-Host '目的：防止多台 iPhone 在空闲时被系统挂起 USB 端口，'
-Write-Host '       避免端口恢复失败造成的设备掉线。'
-Write-Host '影响：电脑空闲时省电略降，不影响正常使用；'
-Write-Host '       不删除任何数据、不修改手机。'
 Write-Host ''
 
 $usbGroup = '2a737441-1930-4402-8d77-b2bebba308a3'
@@ -74,7 +61,6 @@ Write-Host '全部完成。'
 Write-Host '提示：'
 Write-Host '  1. 建议重启电脑，让以上设置完全生效；'
 Write-Host '  2. 设备较多时，建议把集线器插到 USB 3.0 口（蓝色口）；'
-Write-Host '  3. 若之后仍有设备掉线，请在任务列表或工作台中反馈。'
 Write-Host '=================================================='
 Write-Host ''
 Read-Host '按回车键关闭本窗口'

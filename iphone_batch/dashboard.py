@@ -720,23 +720,74 @@ def main():
             if self.path.startswith('/api/sms-tasks/') and self.path.endswith('/resume'):
                 try:
                     identifier=self.path.removeprefix('/api/sms-tasks/').removesuffix('/resume')
+                    length=int(self.headers.get('Content-Length','0'))
+                    body={}
+                    if 0<length<=1024:
+                        self.connection.settimeout(15)
+                        parsed=json.loads(self.rfile.read(length))
+                        if not isinstance(parsed,dict):raise ValueError('无效请求')
+                        body=parsed
                     task=sms_task_runner.snapshot(identifier)
+                    device=body.get('device')
+                    if device is not None:
+                        if device not in {row['udid'] for row in task.get('devices',[])}:
+                            raise ValueError('任务中不存在该设备')
+                        target=next((row for row in devices if row['udid']==device),None)
+                        if target is None:raise ValueError('任务设备已不存在')
+                        require_control(target)
+                        return self.respond(200,sms_task_runner.resume_device(identifier,device))
+                    needed={item['device'] for item in task.get('items',[]) if item.get('status')=='queued'}
                     for configured in task['devices']:
+                        if configured['udid'] not in needed:continue
                         target=next((row for row in devices if row['udid']==configured['udid']),None)
                         if target is None:raise ValueError('任务设备已不存在')
                         require_control(target)
+                    if task.get('status')=='paused':
+                        return self.respond(200,sms_task_runner.resume_paused(identifier))
                     return self.respond(200,sms_task_runner.resume_unsent(identifier))
+                except ValueError as exc:
+                    return self.respond(400,{'error':str(exc)})
+            if self.path.startswith('/api/sms-tasks/') and self.path.endswith('/pause'):
+                try:
+                    identifier=self.path.removeprefix('/api/sms-tasks/').removesuffix('/pause')
+                    length=int(self.headers.get('Content-Length','0'))
+                    body={}
+                    if 0<length<=1024:
+                        self.connection.settimeout(15)
+                        parsed=json.loads(self.rfile.read(length))
+                        if not isinstance(parsed,dict):raise ValueError('无效请求')
+                        body=parsed
+                    device=body.get('device')
+                    if device is None:
+                        return self.respond(200,sms_task_runner.pause(identifier))
+                    task=sms_task_runner.snapshot(identifier)
+                    if device not in {row['udid'] for row in task.get('devices',[])}:
+                        raise ValueError('任务中不存在该设备')
+                    return self.respond(200,sms_task_runner.pause_device(identifier,device))
                 except ValueError as exc:
                     return self.respond(400,{'error':str(exc)})
             if self.path.startswith('/api/sms-tasks/') and self.path.endswith('/cancel'):
                 try:
                     identifier=self.path.removeprefix('/api/sms-tasks/').removesuffix('/cancel')
-                    return self.respond(200,sms_task_runner.cancel(identifier))
+                    length=int(self.headers.get('Content-Length','0'))
+                    body={}
+                    if 0<length<=1024:
+                        self.connection.settimeout(15)
+                        parsed=json.loads(self.rfile.read(length))
+                        if not isinstance(parsed,dict):raise ValueError('无效请求')
+                        body=parsed
+                    device=body.get('device')
+                    if device is None:
+                        return self.respond(200,sms_task_runner.cancel(identifier))
+                    task=sms_task_runner.snapshot(identifier)
+                    if device not in {row['udid'] for row in task.get('devices',[])}:
+                        raise ValueError('任务中不存在该设备')
+                    return self.respond(200,sms_task_runner.cancel_device(identifier,device))
                 except ValueError as exc:
                     return self.respond(400,{'error':str(exc)})
             if self.path == '/api/usb-stability/run':
                 try:
-                    script = ROOT / 'iphone_batch' / 'usb_stability.ps1'
+                    script = ROOT / 'usb_stability.ps1'
                     if not script.is_file():
                         raise ValueError('USB 稳定性脚本缺失，请重新安装工作台')
                     if os.name != 'nt':
