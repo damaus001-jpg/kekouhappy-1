@@ -1515,11 +1515,14 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
    }catch(error){notice('今日统计读取失败：'+error.message);}
    finally{statsLoading=false;statsRefresh.disabled=false;statsRefresh.textContent='刷新统计';}
   }
-  statsOpen.addEventListener('click',()=>{if(!statsDialog.open)statsDialog.showModal();void loadStats();});
+  const rememberOpen=()=>{try{sessionStorage.setItem('stats-dialog-open',statsDialog.open?'1':'0');}catch(error){}};
+  statsOpen.addEventListener('click',()=>{if(!statsDialog.open)statsDialog.showModal();rememberOpen();void loadStats();});
   statsClose.addEventListener('click',()=>statsDialog.close());
-  statsDialog.addEventListener('close',()=>{try{sessionStorage.setItem('stats-dialog-open',statsDialog.open?'1':'0');}catch(error){}});
+  statsDialog.addEventListener('close',rememberOpen);
   statsRefresh.addEventListener('click',()=>void loadStats());
-  if(sessionStorage.getItem('stats-dialog-open')==='1'){statsDialog.showModal();void loadStats();}
+  if(sessionStorage.getItem('stats-dialog-open')==='1'){
+   setTimeout(()=>{if(!statsDialog.open){statsDialog.showModal();rememberOpen();void loadStats();}},80);
+  }
   for(const tab of document.querySelectorAll('.daily-stats-tab')){
    tab.addEventListener('click',()=>{
     statsView=tab.dataset.statsView;
