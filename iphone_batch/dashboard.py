@@ -523,6 +523,10 @@ def main():
                 reconnects.stage(device['udid'],'trusting')
                 device['error']='正在检查并修复信任连接；若手机弹出提示，请确认信任'
                 repair_phone_trust(device,stopping=stopping)
+                # Rebuilt trust means the phone was reset or re-flashed. Treat
+                # its next startup as a first setup so the queue grants the
+                # initial timeout for developer-image preparation.
+                startup_queue.discard_ready(device['udid'])
             if stopping.is_set():raise ValueError('工作台正在关闭，设备恢复已停止')
             reset_error=None
             if not reboot:
@@ -937,6 +941,9 @@ def main():
                     with registry.lock:
                         if device['udid'] not in {d['udid'] for d in devices}:raise ValueError('信任已建立，但手机已断开，请重新连接')
                         retry_policy.reset(device['udid'])
+                        # Rebuilt trust means the phone was reset or re-flashed:
+                        # grant the initial startup timeout for image preparation.
+                        startup_queue.discard_ready(device['udid'])
                         device['error']='信任已建立，正在检查开发者模式并启动投屏…'
                         launch_viewer(device)
                     return self.respond(200,{'ok':True,'message':result['message']+'；正在检查开发者模式并启动投屏'})
