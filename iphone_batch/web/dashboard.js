@@ -100,9 +100,11 @@ class GlobalMonitor {
   if(signature===this.switcherSignature)return;
   const newSmsButton=document.getElementById('new-sms-task');
   const taskListButton=document.getElementById('sms-task-list-open');
+  const statsButton=document.getElementById('daily-stats-open');
   this.switcherSignature=signature;this.switcher.replaceChildren();this.switcher.hidden=false;
   if(newSmsButton)this.switcher.append(newSmsButton);
   if(taskListButton)this.switcher.append(taskListButton);
+  if(statsButton)this.switcher.append(statsButton);
   for(const {device,label} of entries){
    const button=document.createElement('button');button.type='button';button.className='current-display-device';
    button.textContent=label.number;button.title='切换到 '+label.number;button.setAttribute('aria-pressed',String(device.udid===this.selected));
