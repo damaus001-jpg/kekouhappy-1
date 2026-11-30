@@ -1439,20 +1439,94 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
   }catch(error){status('任务未创建：'+error.message,true);}
   finally{inflight=false;get('submit').disabled=false;get('submit').removeAttribute('aria-busy');}
  });
- const dailyStatsRefresh=document.getElementById('daily-stats-refresh');
- if(dailyStatsRefresh){
-  dailyStatsRefresh.addEventListener('click',async()=>{
-   const sent=document.getElementById('daily-sent'),replied=document.getElementById('daily-replied'),
-    detailed=document.getElementById('daily-detailed');
-   dailyStatsRefresh.disabled=true;dailyStatsRefresh.textContent='统计中…';
+ const statsDialog=document.getElementById('daily-stats-dialog');
+ if(statsDialog){
+  const statsRefresh=document.getElementById('daily-stats-refresh'),statsClose=document.getElementById('daily-stats-close'),
+   statsOpen=document.getElementById('daily-stats-open'),statsChart=document.getElementById('daily-stats-chart'),
+   statsTooltip=document.getElementById('daily-stats-tooltip'),statsLegend=document.getElementById('daily-stats-legend');
+  let statsCache=null,statsView='daily',statsLoading=false;
+  const SERIES=[
+   {key:'sent',label:'发送',color:'#e8e6c8',dashed:false,axis:'count'},
+   {key:'replied',label:'回复',color:'#4AADE8',dashed:false,axis:'count'},
+   {key:'detailed',label:'详聊',color:'#B48EAD',dashed:false,axis:'count'},
+   {key:'reply_rate',label:'回复率',color:'#6fbf73',dashed:true,axis:'rate'},
+   {key:'detailed_rate',label:'详聊转化率',color:'#f27979',dashed:true,axis:'rate'}];
+  statsLegend.innerHTML=SERIES.map(s=>`<span class="legend-item"><span class="legend-dot${s.dashed?' dashed':''}" style="border-color:${s.color}"></span>${s.label}${s.axis==='rate'?'（右侧 %）':''}</span>`).join('');
+  const statsPoints=()=>(statsCache&&statsCache[statsView])||[];
+  function renderStatsChart(){
+   const data=statsPoints(),W=760,H=300,padL=46,padR=56,padT=16,padB=30;
+   const plotW=W-padL-padR,plotH=H-padT-padB;
+   const xFor=i=>data.length<=1?padL+plotW/2:padL+plotW*i/(data.length-1);
+   const maxCount=Math.max(1,...data.map(d=>Math.max(d.sent,d.replied,d.detailed)));
+   const yCount=v=>padT+plotH-Math.min(v,maxCount)/maxCount*plotH;
+   const yRate=v=>padT+plotH-Math.min(Math.max(v,0),100)/100*plotH;
+   let html='';
+   for(let i=0;i<=4;i++){
+    const y=padT+plotH-plotH*i/4;
+    html+=`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W-padR}" y2="${y.toFixed(1)}" stroke="rgba(255,255,255,.10)"/>`;
+    html+=`<text x="${padL-6}" y="${(y+4).toFixed(1)}" text-anchor="end" font-size="10" fill="#9aa089">${Math.round(maxCount*i/4)}</text>`;
+    html+=`<text x="${W-padR+6}" y="${(y+4).toFixed(1)}" font-size="10" fill="#9aa089">${Math.round(100*i/4)}%</text>`;
+   }
+   html+=`<text x="${padL-6}" y="${(padT-4).toFixed(1)}" text-anchor="end" font-size="10" fill="#9aa089">数量</text>`;
+   html+=`<text x="${W-padR+6}" y="${(padT-4).toFixed(1)}" font-size="10" fill="#9aa089">比例</text>`;
+   data.forEach((d,i)=>{
+    const label=statsView==='daily'?`${Number(d.day.slice(5,7))}/${Number(d.day.slice(8,10))}`:(d.label||d.day.slice(5));
+    html+=`<text x="${xFor(i).toFixed(1)}" y="${H-8}" text-anchor="middle" font-size="10" fill="#9aa089">${label}</text>`;
+   });
+   for(const s of SERIES){
+    const yFn=s.axis==='rate'?yRate:yCount;
+    const path=data.map((d,i)=>`${i?'L':'M'}${xFor(i).toFixed(1)},${yFn(d[s.key]).toFixed(1)}`).join('');
+    html+=`<path d="${path}" fill="none" stroke="${s.color}" stroke-width="2"${s.dashed?' stroke-dasharray="5 4"':''} stroke-linejoin="round"/>`;
+    data.forEach((d,i)=>{
+     html+=`<circle cx="${xFor(i).toFixed(1)}" cy="${yFn(d[s.key]).toFixed(1)}" r="3" fill="${s.color}" data-stats-index="${i}"/>`;
+    });
+   }
+   html+=`<line id="stats-guide" x1="0" y1="${padT}" x2="0" y2="${H-padB}" stroke="rgba(255,255,255,.28)" visibility="hidden"/>`;
+   statsChart.innerHTML=html;
+   statsChart.onmousemove=event=>{
+    const dataNow=statsPoints();if(!dataNow.length)return;
+    const rect=statsChart.getBoundingClientRect();
+    const sx=(event.clientX-rect.left)/rect.width*W;
+    let index=0,best=Infinity;
+    dataNow.forEach((d,i)=>{const dist=Math.abs(xFor(i)-sx);if(dist<best){best=dist;index=i;}});
+    const d=dataNow[index],x=xFor(index);
+    const guide=statsChart.querySelector('#stats-guide');
+    if(guide){guide.setAttribute('x1',x.toFixed(1));guide.setAttribute('x2',x.toFixed(1));guide.setAttribute('visibility','visible');}
+    const dayLabel=statsView==='daily'?d.day:(d.label||d.day);
+    const rate=value=>value===0?'0.0%':(value*100).toFixed(1)+'%';
+    statsTooltip.innerHTML=`<div class="tooltip-day">${dayLabel}</div>`+
+     `发送 ${d.sent} · 回复 ${d.replied} · 详聊 ${d.detailed}<br>`+
+     `回复率 ${rate(d.reply_rate)} · 详聊转化率 ${rate(d.detailed_rate)}`;
+    statsTooltip.hidden=false;
+    const wrap=statsTooltip.parentElement.getBoundingClientRect();
+    const left=Math.min(Math.max(0,x/W*rect.width-75),wrap.width-160);
+    statsTooltip.style.left=left+'px';
+    statsTooltip.style.top=Math.max(0,((padT)/H)*rect.height+4)+'px';
+   };
+   statsChart.onmouseleave=()=>{statsTooltip.hidden=true;const guide=statsChart.querySelector('#stats-guide');if(guide)guide.setAttribute('visibility','hidden');};
+  }
+  async function loadStats(){
+   if(statsLoading)return;statsLoading=true;
+   statsRefresh.disabled=true;statsRefresh.textContent='统计中…';
    try{
-    const stats=await deviceRequest('/api/daily-stats',{},15000);
-    if(sent)sent.textContent=String(stats.sent_today??'—');
-    if(replied)replied.textContent=String(stats.replied_today??'—');
-    if(detailed)detailed.textContent=String(stats.detailed_today??'—');
+    statsCache=await deviceRequest('/api/daily-stats',{},20000);
+    document.getElementById('daily-sent').textContent=String(statsCache.sent_today??'—');
+    document.getElementById('daily-replied').textContent=String(statsCache.replied_today??'—');
+    document.getElementById('daily-detailed').textContent=String(statsCache.detailed_today??'—');
+    renderStatsChart();
    }catch(error){notice('今日统计读取失败：'+error.message);}
-   finally{dailyStatsRefresh.disabled=false;dailyStatsRefresh.textContent='刷新统计';}
-  });
+   finally{statsLoading=false;statsRefresh.disabled=false;statsRefresh.textContent='刷新统计';}
+  }
+  statsOpen.addEventListener('click',()=>{if(!statsDialog.open)statsDialog.showModal();void loadStats();});
+  statsClose.addEventListener('click',()=>statsDialog.close());
+  statsRefresh.addEventListener('click',()=>void loadStats());
+  for(const tab of document.querySelectorAll('.daily-stats-tab')){
+   tab.addEventListener('click',()=>{
+    statsView=tab.dataset.statsView;
+    for(const other of document.querySelectorAll('.daily-stats-tab'))other.setAttribute('aria-selected',String(other===tab));
+    renderStatsChart();
+   });
+  }
  }
 })();
 
