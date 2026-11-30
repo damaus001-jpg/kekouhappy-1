@@ -1141,6 +1141,13 @@ def main():
         if unread_badge_monitor is not None:
             threading.Thread(target=unread_badge_monitor.run,name='unread-icon-badges',daemon=True).start()
         threading.Thread(target=sms_task_runner.run,name='sms-task-scheduler',daemon=True).start()
+        def _warm_stats_caches():
+            try:
+                from daily_stats import warm_caches
+                warm_caches(ROOT / '.device-data')
+            except Exception:
+                pass
+        threading.Thread(target=_warm_stats_caches,name='daily-stats-warm',daemon=True).start()
         controller.emit({'status':'dashboard_ready','url':f'http://127.0.0.1:{args.port}/','devices':devices})
         server.serve_forever(poll_interval=0.25)
     finally:

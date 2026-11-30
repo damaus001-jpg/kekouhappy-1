@@ -1,5 +1,6 @@
 """Daily/windowed statistics for the stats dialog (day / natural week / natural month)."""
 import json
+import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -8,6 +9,24 @@ DETAILED_CHAT_KEYWORDS = ('signal', 'whatsapp')
 DAILY_WINDOW = 14
 WEEKLY_WINDOW = 12
 MONTHLY_WINDOW = 12
+
+_json_cache = {}
+_json_lock = threading.Lock()
+_JSON_CACHE_LIMIT = 1536
+
+
+def _cached_json(path, stat):
+    """Cache parsed JSON per (path, mtime, size) so repeated stat scans skip IO."""
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    with _json_lock:
+        value = _json_cache.get(key)
+    if value is None:
+        value = json.loads(path.read_text(encoding='utf-8-sig'))
+        with _json_lock:
+            if len(_json_cache) >= _JSON_CACHE_LIMIT:
+                _json_cache.clear()
+            _json_cache[key] = value
+    return value
 
 
 def local_date(value):
@@ -24,7 +43,7 @@ def sent_by_day(root):
     days = {}
     for item_path in (Path(root) / 'workspace' / 'sms-tasks').glob('*/items/*.json'):
         try:
-            item = json.loads(item_path.read_text(encoding='utf-8-sig'))
+            item = _cached_json(item_path, item_path.stat())
         except (OSError, ValueError):
             continue
         if item.get('status') != 'sent_verified':
@@ -35,7 +54,7 @@ def sent_by_day(root):
             days.setdefault(day, set()).add(number)
     for path in (Path(root) / 'workspace' / 'replies').glob('*.json'):
         try:
-            record = json.loads(path.read_text(encoding='utf-8-sig'))
+            record = _cached_json(path, path.stat())
         except (OSError, ValueError):
             continue
         if record.get('status') != 'sent_verified':
@@ -47,40 +66,53 @@ def sent_by_day(root):
     return days
 
 
+def wall_scan(root, devices):
+    """One pass over all wall files: numbers with any incoming bubble, plus
+    keyword hits grouped by bubble date (legacy messages are anchored on demand)."""
+    import re
+    from native_conversation import phone_key
+    from bubble_records import anchor_saved_messages
+    pattern = re.compile('|'.join(DETAILED_CHAT_KEYWORDS), re.I)
+    directory = Path(root) / 'diagnostics'
+    replied = set()
+    detailed = {}
+    device_set = set(devices)
+    for path in [*directory.glob('*-reading.json'), *directory.glob('*-translated.json')]:
+        try:
+            value = _cached_json(path, path.stat())
+        except (OSError, ValueError):
+            continue
+        if value.get('device') not in device_set:
+            continue
+        number = phone_key(value.get('phone_number') or value.get('contact') or '')
+        if not number:
+            continue
+        messages = value.get('messages', [])
+        if messages and any(message.get('date') is None for message in messages):
+            messages = anchor_saved_messages(messages, value.get('created'))
+        for message in messages:
+            if message.get('side') == 'incoming':
+                replied.add(number)
+                break
+        for message in messages:
+            day = message.get('date')
+            if isinstance(day, str) and len(day) == 10 and pattern.search(message.get('text') or ''):
+                try:
+                    day = date.fromisoformat(day)
+                except ValueError:
+                    continue
+                detailed.setdefault(day, set()).add(number)
+    return replied, detailed
+
+
 def walled_numbers_with_incoming(root, devices):
     """Numbers that have any walled incoming bubble, regardless of date."""
-    from native_conversation import phone_key
-    from message_archive import conversations
-    replied = set()
-    for device in devices:
-        for record in conversations(device, Path(root) / 'diagnostics'):
-            number = phone_key(record.get('phone_number') or record.get('contact') or '')
-            if number and any(message.get('side') == 'incoming' for message in record.get('messages', [])):
-                replied.add(number)
-    return replied
+    return wall_scan(root, devices)[0]
 
 
 def detailed_by_day(root, devices):
     """Numbers whose walled bubbles carry Signal/WhatsApp keywords, by bubble date."""
-    import re
-    from native_conversation import phone_key
-    from message_archive import conversations
-    pattern = re.compile('|'.join(DETAILED_CHAT_KEYWORDS), re.I)
-    days = {}
-    for device in devices:
-        for record in conversations(device, Path(root) / 'diagnostics'):
-            number = phone_key(record.get('phone_number') or record.get('contact') or '')
-            if not number:
-                continue
-            for message in record.get('messages', []):
-                day = message.get('date')
-                if isinstance(day, str) and len(day) == 10 and pattern.search(message.get('text') or ''):
-                    try:
-                        day = date.fromisoformat(day)
-                    except ValueError:
-                        continue
-                    days.setdefault(day, set()).add(number)
-    return days
+    return wall_scan(root, devices)[1]
 
 
 def rates(sent, replied, detailed):
@@ -141,11 +173,21 @@ def monthly_series(today, sent_numbers, replied_numbers, detailed_numbers, month
     return series
 
 
+def warm_caches(root):
+    """Pre-read all stat source files into the process cache (startup warm-up)."""
+    for pattern in ('diagnostics/sms-live-*-reading.json', 'diagnostics/sms-live-*-translated.json',
+                    'workspace/sms-tasks/*/items/*.json', 'workspace/replies/*.json'):
+        for path in Path(root).glob(pattern):
+            try:
+                _cached_json(path, path.stat())
+            except (OSError, ValueError):
+                continue
+
+
 def daily_stats(root, devices):
     today = date.today()
     sent_numbers = sent_by_day(root)
-    replied_numbers = walled_numbers_with_incoming(root, devices)
-    detailed_numbers = detailed_by_day(root, devices)
+    replied_numbers, detailed_numbers = wall_scan(root, devices)
     today_point = point_for(today, sent_numbers, replied_numbers, detailed_numbers)
     return {'day': today.isoformat(),
             'sent_today': today_point['sent'], 'replied_today': today_point['replied'],
