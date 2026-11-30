@@ -1439,6 +1439,19 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
   }catch(error){status('任务未创建：'+error.message,true);}
   finally{inflight=false;get('submit').disabled=false;get('submit').removeAttribute('aria-busy');}
  });
+ const dailyStatsRefresh=document.getElementById('daily-stats-refresh');
+ if(dailyStatsRefresh){
+  dailyStatsRefresh.addEventListener('click',async()=>{
+   const sent=document.getElementById('daily-sent'),replied=document.getElementById('daily-replied');
+   dailyStatsRefresh.disabled=true;dailyStatsRefresh.textContent='统计中…';
+   try{
+    const stats=await deviceRequest('/api/daily-stats',{},15000);
+    if(sent)sent.textContent=String(stats.sent_today??'—');
+    if(replied)replied.textContent=String(stats.replied_today??'—');
+   }catch(error){notice('今日统计读取失败：'+error.message);}
+   finally{dailyStatsRefresh.disabled=false;dailyStatsRefresh.textContent='刷新统计';}
+  });
+ }
 })();
 
 

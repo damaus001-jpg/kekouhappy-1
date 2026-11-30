@@ -10,6 +10,11 @@
  <div id="device-service-error" role="alert" hidden style="padding:12px 16px;color:#ffb8b8;white-space:pre-wrap"></div>
  <div id="monitor-grid" class="monitor-grid"></div>
  <div id="monitor-empty" class="monitor-empty" hidden>尚未发现手机，请连接 USB、解锁并信任此电脑，然后刷新设备。</div>
+ <div id="daily-stats" class="daily-stats" aria-label="今日发送与回复统计">
+  <div class="daily-stats-line"><span>今日发送</span><strong id="daily-sent">—</strong></div>
+  <div class="daily-stats-line"><span>今日回复</span><strong id="daily-replied">—</strong></div>
+  <button id="daily-stats-refresh" type="button" class="secondary">刷新统计</button>
+ </div>
 </section>
 <main>
  <div id="device-list-state" hidden><span id="device-count"></span><button id="refresh-devices" type="button">刷新设备</button><select id="device-sort"><option value="number">编号从小到大</option><option value="followup">待跟进优先</option><option value="unread">新消息提示数优先</option></select><div id="device-list"></div><div id="previews"></div></div>

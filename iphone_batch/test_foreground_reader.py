@@ -129,8 +129,11 @@ class ForegroundReaderTests(unittest.TestCase):
             self.results.append(result)
         return self.reader.tick({**self.body, **body}, 'one', 'http://127.0.0.1:8080')
 
-    def identify(self):
-        return self.tick({'found': True, 'phone_number': NUMBER})
+    def identify(self, **body):
+        # Number identification runs through probe(); tick() only reads once
+        # a probe has identified the open conversation.
+        self.results.append({'found': True, 'phone_number': NUMBER})
+        return self.reader.probe({**self.body, 'probe_attempt': 1, **body}, 'one', 'base')
 
     def test_identify_then_read_then_only_append_after_change(self):
         self.assertEqual(self.identify()['phase'], 'identified')
@@ -152,7 +155,7 @@ class ForegroundReaderTests(unittest.TestCase):
         self.assertEqual(self.tick(cancel_during_read)['phase'], 'cancelled')
         self.assertIsNone(self.service.ledger.load('one', NUMBER))
         self.assertEqual(self.tick()['phase'], 'cancelled')
-        self.assertEqual(self.tick({'found': True, 'phone_number': NUMBER}, generation=2)['phase'], 'identified')
+        self.assertEqual(self.identify(generation=2)['phase'], 'identified')
 
     def test_selected_device_changed_while_reading_discards_result(self):
         self.identify()
@@ -211,11 +214,22 @@ class ForegroundReaderTests(unittest.TestCase):
         self.assertIsNone(self.reader.states['test-client'].number)
         self.assertIsNone(self.service.ledger.load('one', NUMBER))
 
+    def test_fresh_conversation_quick_wall_schedules_full_read(self):
+        self.identify()
+        result = window(['A', 'B'])
+        result['quick'] = True
+        self.assertEqual(self.tick(result)['phase'], 'saved')
+        state = self.reader.states['test-client']
+        self.assertTrue(state.needs_read)
+        self.assertEqual(state.retry_at, self.clock + 5)
+        self.assertEqual(self.calls, ['auto_probe', 'auto_read'])
+
     def test_manual_operation_lock_prevents_native_access(self):
+        self.identify()
         with patch.object(self.service, 'phone_lock') as lock:
             lock.acquire.return_value = False
             self.assertEqual(self.tick()['phase'], 'busy')
-        self.assertEqual(self.calls, [])
+        self.assertEqual(self.calls, ['auto_probe'])
 
     def test_native_process_is_killed_and_private_job_removed_on_cancel(self):
         process = Mock()

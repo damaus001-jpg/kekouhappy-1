@@ -62,6 +62,37 @@ class ListPageToolbarTests(unittest.TestCase):
             records = asyncio.run(compose_toolbar(None))
         self.assertEqual(records.reason, 'compose_toolbar_verified')
 
+    def test_compose_toolbar_locks_sms_audit_target_when_footer_reads_nothing(self):
+        empty = {'page_type': 'unknown', 'compose_available': False,
+                 'scan_seconds': .1, 'raw_elements': []}
+        good = {'page_type': 'message_list', 'compose_available': True, 'scan_seconds': .1,
+                'raw_elements': [{'caption': 'Compose, Button', 'platform_identifier': 'c'}]}
+
+        def footer_sequence():
+            yield empty
+            yield empty
+            yield empty
+            yield good
+        sequence = iter(footer_sequence())
+        with patch('native_workspace.read_message_footer',
+                   new=AsyncMock(side_effect=lambda service: next(sequence))), \
+                patch('native_foreground.lock_sms_audit_target',
+                      new=AsyncMock(return_value=True)) as lock:
+            records = asyncio.run(compose_toolbar(None))
+        lock.assert_awaited_once()
+        self.assertEqual(records.reason, 'compose_toolbar_verified')
+
+    def test_compose_toolbar_keeps_unknown_caption_snapshot_without_locking(self):
+        unknown = {'page_type': 'unknown', 'compose_available': False, 'scan_seconds': .1,
+                   'raw_elements': [{'caption': 'X, Button', 'platform_identifier': 'x'}]}
+        with patch('native_workspace.read_message_footer',
+                   new=AsyncMock(return_value=unknown)), \
+                patch('native_foreground.lock_sms_audit_target',
+                      new=AsyncMock(return_value=True)) as lock:
+            records = asyncio.run(compose_toolbar(None))
+        lock.assert_not_awaited()
+        self.assertIsNone(records)
+
 
 if __name__ == "__main__":
     unittest.main()

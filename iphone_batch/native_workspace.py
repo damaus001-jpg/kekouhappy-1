@@ -67,7 +67,7 @@ def context(records):
                    for r in records]
     contact, _, _ = parse_records(records)
     from bubble_records import parse_bubbles
-    messages, unknown = parse_bubbles(records, contact)
+    messages, unknown = parse_bubbles(records, contact, datetime.now().date())
     if not messages:
         raise ValueError('当前会话未读到可确认的消息，未发送')
     return {'contact': contact, 'phone_number': phone_key(contact), 'messages': messages,
@@ -216,7 +216,10 @@ async def compose_toolbar(service):
     """Recognize the Messages list using its fixed footer only.
 
     A single reverse scan can miss the fixed footer during page transitions,
-    so retry the short scan a few times before giving up.
+    so retry the short scan a few times before giving up. Devices whose audit
+    focus is stuck on the SpringBoard status bar read no footer elements at
+    all; lock the audit target to the live MobileSMS process once and retry,
+    mirroring the foreground probe recovery.
     """
     footer = None
     for _attempt in range(3):
@@ -225,6 +228,19 @@ async def compose_toolbar(service):
             break
         await asyncio.sleep(.5)
     else:
+        from native_foreground import lock_sms_audit_target, looks_like_status_bar
+        captions = [row.get('caption') or '' for row in footer.get('raw_elements', [])] if footer else []
+        if not captions or all(looks_like_status_bar(caption) for caption in captions):
+            try:
+                if await lock_sms_audit_target(service):
+                    for _attempt in range(3):
+                        footer = await read_message_footer(service)
+                        if footer['page_type'] == 'message_list' and footer['compose_available']:
+                            break
+                        await asyncio.sleep(.5)
+            except Exception:
+                footer = None
+    if footer is None or footer['page_type'] != 'message_list' or not footer['compose_available']:
         return None
     records = ScanResult(footer['raw_elements'])
     records.complete = False

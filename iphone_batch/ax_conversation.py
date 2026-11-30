@@ -19,6 +19,15 @@ async def capture_conversation(service, options=None):
     if hasattr(service, 'set_show_visuals'):
         await service.set_show_visuals(False)
     began = time.monotonic()
+    if options.get('quick'):
+        # A fresh conversation has no history to reconcile: one bottom pass
+        # walls the visible bubbles in seconds, and the caller schedules the
+        # complete two-pass capture for the next tick.
+        try:
+            return await quick_capture(service, options)
+        except (ValueError, TimeoutError):
+            # Rare slow path: fall back to the complete capture below.
+            pass
     deadline = began + 60
     serial = 0
     rounds, bottom = [], None
@@ -202,3 +211,89 @@ async def capture_conversation(service, options=None):
 
 class ChangedConversation(Exception):
     """Capture must leave the newly selected conversation under user control."""
+
+
+async def quick_capture(service, options=None):
+    """Wall a fresh conversation's visible bubbles in a few seconds.
+
+    A newly started conversation has no history to reconcile, so one bottom
+    pass is enough to wall the visible bubbles. The caller follows up with
+    the complete two-pass capture on the next tick.
+    """
+    options = options or {}
+    if hasattr(service, 'set_show_visuals'):
+        await service.set_show_visuals(False)
+    began = time.monotonic()
+    deadline = began + 25
+    serial = 0
+    number = contact = None
+
+    async def receive(timeout):
+        async with asyncio.timeout(timeout):
+            while True:
+                name, args = await service._event_queue.get()
+                if name != 'hostInspectorCurrentElementChanged:':
+                    continue
+                data = deserialize_object(service._extract_event_payload(args))
+                items = data if isinstance(data, list) else [data]
+                if items:
+                    return items[0]
+
+    async def move(direction):
+        while not service._event_queue.empty():
+            service._event_queue.get_nowait()
+        await service.move_focus(direction)
+        item = await receive(1.5)
+        until = time.monotonic() + .25
+        while time.monotonic() < until:
+            try:
+                item = await receive(min(.12, max(.001, until - time.monotonic())))
+            except TimeoutError:
+                break
+        other = title_number(item.caption or '')
+        if other and other != number:
+            raise ChangedConversation()
+        return item
+
+    async def inspect(item, *, deadline):
+        nonlocal serial
+        serial += 1
+        return await inspect_node(focus_row(item), contact, occurrence=serial,
+                                  query_label=lambda: service.element_attribute(item.element.identifier, 'Label'),
+                                  deadline=deadline)
+
+    try:
+        async with asyncio.timeout(max(.001, deadline - time.monotonic() - 8)):
+            title = await confirmed_title(service)
+            if not title.get('found'):
+                raise ValueError('未确认当前会话手机号')
+            number, contact = title['phone_number'], title['contact']
+            if options.get('phone_number') and options['phone_number'] != number:
+                return {'changed': True, 'phone_number': number}
+            await service.set_app_monitoring_enabled(True)
+            await service.set_monitored_event_type()
+            result = await reach_bottom(move=move, inspect=inspect, deadline=deadline)
+            if not result['confirmed'] or not result['latest']:
+                raise ValueError('底部消息与输入框或加号尚未确认')
+    except ChangedConversation:
+        return {'changed': True, 'phone_number': number}
+    finally:
+        try:
+            await service.set_app_monitoring_enabled(False)
+        except Exception:
+            pass
+    messages = list(result['messages'])
+    attach_checks(result['checks'], messages, reverse=False)
+    for index, message in enumerate(messages, 1):
+        message['sequence'] = index
+    unknown = [check for check in result['checks'] if check.get('needs_recheck')]
+    fingerprint = hashlib.sha256(json.dumps(
+        [(m.get('side'), m.get('time'), m.get('kind'), m.get('text'), m.get('element_id'), m.get('bubble_status'))
+         for m in messages[-6:]], ensure_ascii=False).encode()).hexdigest()
+    from native_workspace import digest
+    return {'phone_number': number, 'contact': contact, 'messages': messages,
+            'unclassified': unknown, 'fingerprint': fingerprint,
+            'context_fingerprint': digest(messages), 'bounded_complete': False,
+            'history_complete': False, 'source': 'native-quick', 'read_mode': 'ax-quick',
+            'quick': True, 'bottom_confirmed': True,
+            'elapsed_seconds': round(time.monotonic() - began, 3)}

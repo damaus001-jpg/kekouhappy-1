@@ -1,6 +1,7 @@
 """Archive and read original conversations without translation or phone access."""
 import json
 from pathlib import Path
+from bubble_records import anchor_saved_messages
 from bubble_status import enrich_saved
 
 
@@ -37,6 +38,7 @@ def conversations(device, directory=None):
                 if reading and len(reading) >= len(value.get('messages', [])):
                     value['messages'] = reading
             enrich_saved(value)
+            value['messages'] = anchor_saved_messages(value.get('messages', []), value.get('created'))
             results.append({'id': path.stem, 'contact': value['contact'], 'created': value.get('created'),
                             'source': value.get('source', 'saved'), 'phone_number': value.get('phone_number'),
                             'context_fingerprint': value.get('context_fingerprint'),

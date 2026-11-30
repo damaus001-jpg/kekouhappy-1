@@ -251,7 +251,10 @@ class ForegroundSyncController {
     this.status('读取已中断，请点击当前短信会话重新识别',false);return;
    }
    if(action==='probe'&&['not_found','busy','awaiting_tap','error'].includes(result.phase)&&this.retryProbe())return;
-   this.nextAt=result.phase==='not_found'?Infinity:this.clock()+Math.max(300,Number(result.next_seconds||2)*1000);
+   // A successful identification starts the read immediately; the visible
+   // bubbles of a fresh conversation must reach the wall within seconds.
+   const followupDelay=action==='probe'&&result.phase==='identified'?0:Math.max(300,Number(result.next_seconds||2)*1000);
+   this.nextAt=result.phase==='not_found'?Infinity:this.clock()+followupDelay;
    if(result.phase==='error'){
     this.sessionPrepared=false;
     if(action==='probe')this.nextAt=Infinity;

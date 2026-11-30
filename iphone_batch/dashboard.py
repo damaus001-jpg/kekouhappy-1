@@ -652,6 +652,12 @@ def main():
                 return self.respond(200,{'tasks':sms_task_runner.daily_summary()})
             if parsed.path == '/api/cpu':
                 return self.respond(200, {'cpu_percent': cpu_usage.snapshot()})
+            if parsed.path == '/api/daily-stats':
+                from daily_stats import daily_stats
+                try:
+                    return self.respond(200, daily_stats(ROOT / '.device-data', [d['udid'] for d in devices]))
+                except (OSError, ValueError, TypeError):
+                    return self.respond(200, {'day': None, 'sent_today': 0, 'replied_today': 0})
             if parsed.path == '/api/contact-profile':
                 query = parse_qs(parsed.query)
                 device = query.get('device', [''])[0]

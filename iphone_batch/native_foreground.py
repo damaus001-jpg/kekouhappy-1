@@ -1,5 +1,6 @@
 """Small title checks and bounded reverse reads; no taps, gestures or sends."""
 import asyncio
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -68,7 +69,9 @@ async def lock_sms_audit_target(service):
     when a unique MobileSMS pid was applied."""
     try:
         from pymobiledevice3.services.os_trace import OsTraceService
-        lockdown = getattr(service, 'lockdown', None)
+        # Current pymobiledevice3 stores the lockdown provider as _lockdown;
+        # keep the older public name for compatibility.
+        lockdown = getattr(service, 'lockdown', None) or getattr(service, '_lockdown', None)
         if lockdown is None:
             return False
         async with OsTraceService(lockdown) as trace:
@@ -228,7 +231,7 @@ async def read_window(service, options, *, tail=False):
         if any(marker in caption for marker, _ in TITLE_MARKERS):
             stop['reason'] = 'title'
             return True
-        messages, _ = parse_bubbles(list(reversed(observed)), contact)
+        messages, _ = parse_bubbles(list(reversed(observed)), contact, datetime.now().date())
         if tail:
             if options.get('tail_limit') == 1 and messages:
                 stop['reason'] = 'latest_watch'
@@ -257,7 +260,7 @@ async def read_window(service, options, *, tail=False):
     records = list(reversed(observed))
     if stop['reason'] == 'input_active':
         return {'phone_number': expected, 'input_active': True}
-    messages, unknown = parse_bubbles(records, contact)
+    messages, unknown = parse_bubbles(records, contact, datetime.now().date())
     signature = hashlib.sha256(json.dumps(
         [(m.get('side'), m.get('time'), m.get('kind'), m.get('text'), m.get('element_id'), m.get('bubble_status'))
          for m in messages[-6:]], ensure_ascii=False).encode()).hexdigest() if messages else None

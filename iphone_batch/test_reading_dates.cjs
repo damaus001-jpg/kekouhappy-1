@@ -40,6 +40,26 @@ async function run() {
   ]);
   assert.equal(labels.incomingStatus,false);
   assert.equal(labels.delivered,'已送达');
+  const anchored = await client.evaluate(`
+   const isoDate=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+   const now=new Date();now.setHours(0,0,0,0);
+   const yesterday=new Date(now.getTime()-86400000);
+   const older=new Date(now.getTime()-3*86400000);
+   savedConversations=[{id:'anchored',messages:[
+    {date:isoDate(now),date_label:'Today 10:26',time:'10:26',text:'A',side:'outgoing'},
+    {date:isoDate(yesterday),date_label:'Yesterday 11:55',time:'11:55',text:'B',side:'incoming'},
+    {date:isoDate(older),date_label:'November 26, 2026',time:'18:05',text:'C',side:'outgoing'}
+   ]}];currentConversationId='anchored';renderConversation();
+   const overlay=overlayReadingRow(
+    {date_label:'Today 10:26',date:null,date_precision:'relative-label',side:'outgoing',text:'A',time:'10:26'},
+    {date:'2026-11-26',date_label:'November 26, 2026',date_precision:'day',side:'outgoing',text:'A',time:'10:26'});
+   ({labels:Array.from(document.querySelectorAll('.message-date'),n=>n.textContent),
+     overlayDate:overlay.date,overlayLabel:overlay.date_label,
+     oldMonth:(older.getMonth()+1),oldDay:older.getDate()})
+  `);
+  assert.deepEqual(anchored.labels,['今天 10:26','昨天 11:55',anchored.oldMonth+'月'+anchored.oldDay+'日 18:05']);
+  assert.equal(anchored.overlayDate,'2026-11-26');
+  assert.equal(anchored.overlayLabel,'November 26, 2026');
   console.log('Chinese date separators and relative-date refresh passed in browser');
  } finally {
   await client.call('Browser.close').catch(()=>{});

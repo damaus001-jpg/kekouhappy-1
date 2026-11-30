@@ -398,6 +398,11 @@ class ForegroundReader:
             action = 'auto_read' if reading else 'auto_tail'
             options = {'phone_number': state.number, 'contact': state.contact or state.number,
                        'history': history[-80:], 'allow_overlap_stop': not state.expand and not bool((prior or {}).get('pending_windows'))}
+            # A brand-new conversation has nothing to reconcile: wall the two
+            # visible bubbles with the quick bottom pass first, then schedule
+            # the complete capture for the next tick.
+            if reading and not history and not bool((prior or {}).get('pending_windows')):
+                options['quick'] = True
             if not reading and state.attempts >= 2 and state.unconfirmed_window:
                 options['tail_limit'] = 1
             client, generation = self.identity(body)
@@ -479,6 +484,12 @@ class ForegroundReader:
                 state.retry_at = self.clock() + (0 if confirmed else 10)
                 state.verified_at = self.clock()
                 state.fingerprint = None
+                if result.get('quick'):
+                    # The quick pass already walled the visible bubbles; follow
+                    # up with the complete two-pass capture shortly after so
+                    # the saved history catches up without blocking the wall.
+                    state.needs_read = True
+                    state.retry_at = self.clock() + 5
             if cancelled():
                 raise ReadingCancelled()
             response = {'phase': 'saved' if confirmed else 'unconfirmed', 'phone_number': state.number,

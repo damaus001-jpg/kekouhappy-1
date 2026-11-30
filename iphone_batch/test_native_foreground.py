@@ -257,6 +257,32 @@ class NativeForegroundTests(unittest.IsolatedAsyncioTestCase):
         messages, _ = parse_bubbles(records, NUMBER)
         self.assertEqual([m['text'] for m in messages], ['A', 'B', 'A'])
 
+    async def test_lock_sms_audit_target_uses_private_lockdown_attribute(self):
+        from native_foreground import lock_sms_audit_target
+
+        class FakeTrace:
+            def __init__(self, payload):
+                self.payload = payload
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *unused):
+                return False
+
+            async def get_pid_list(self):
+                return self.payload
+
+        service = SimpleNamespace(_lockdown='lockdown-object', _event_queue=asyncio.Queue())
+        service._invoke = AsyncMock()
+        payload = {'Payload': {'111': {'ProcessName': 'MobileSMS'},
+                               '222': {'ProcessName': 'OtherProcess'}}}
+        with patch('pymobiledevice3.services.os_trace.OsTraceService',
+                   return_value=FakeTrace(payload)):
+            result = await lock_sms_audit_target(service)
+        self.assertTrue(result)
+        service._invoke.assert_awaited_once_with('deviceSetAuditTargetPid:', 111, expects_reply=False)
+
 
 if __name__ == '__main__':
     unittest.main()

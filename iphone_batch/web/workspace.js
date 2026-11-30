@@ -87,13 +87,16 @@ function overlayReadingRow(old,observed){
  const row={...old,...observed,reading_key:readingRowKey(old)};
  if(['incoming','outgoing'].includes(old.side)&&!['incoming','outgoing'].includes(observed.side))row.side=old.side;
  // Database timestamps and phone clocks have different formats/timezones.
- // Keep already displayed, known metadata until a previously missing field is filled.
- if(!old.reading_pending)for(const field of ['time','date','date_label','date_precision','date_year','date_source']){
+ // Keep an already displayed clock until the fresh observation fills it, but
+ // let fresh date fields win: re-observed separators and anchored dates must
+ // replace stored relative labels instead of freezing "今天" forever.
+ if(!old.reading_pending)for(const field of ['time']){
   if(old[field]!==undefined&&old[field]!==null&&old[field]!=='')row[field]=old[field];
  }
- const oldRelative=String(old.date_label||'').match(/^(Today|Yesterday|今天|昨天)(?=\s|$)/i);
- const newRelative=String(observed.date_label||'').match(/^(Today|Yesterday|今天|昨天)(?=\s|$)/i);
- if(oldRelative&&newRelative&&oldRelative[1].toLowerCase()!==newRelative[1].toLowerCase()&&!observed.reading_pending)row.date_label=observed.date_label;
+ for(const field of ['date','date_label','date_precision','date_year','date_source']){
+  if(row[field]!==undefined&&row[field]!==null&&row[field]!=='')continue;
+  if(!old.reading_pending&&old[field]!==undefined&&old[field]!==null&&old[field]!=='')row[field]=old[field];
+ }
  if(observed.bubble_status){
   row.bubble_status={...old.bubble_status,...observed.bubble_status};
   if(observed.bubble_status.delivery&&!observed.bubble_status.read_time)delete row.bubble_status.read_time;
@@ -216,6 +219,26 @@ function readingDateLabel(message){
   clockText=' '+String(hour).padStart(2,'0')+':'+clock[2];
  }
  const day=clock?raw.slice(0,clock.index).trim():raw;
+ // Anchored absolute dates roll with the calendar, exactly like the phone's
+ // own separator: 今天 the first day, 昨天 the next, then x月x日 afterwards.
+ // Relative labels without an anchor keep the legacy verbatim translation.
+ const anchored=typeof message.date==='string'?message.date.match(/^(\d{4})-(\d{2})-(\d{2})$/):null;
+ if(anchored){
+  const year=Number(anchored[1]),month=Number(anchored[2]),dayNumber=Number(anchored[3]);
+  const target=new Date(year,month-1,dayNumber);
+  const today=new Date();today.setHours(0,0,0,0);
+  const diff=Math.round((today-target)/86400000);
+  let label;
+  if(diff===0)label='今天';
+  else if(diff===1)label='昨天';
+  else label=(year!==today.getFullYear()?year+'年':'')+month+'月'+dayNumber+'日';
+  let anchoredClock=clockText;
+  if(!anchoredClock&&typeof message.time==='string'){
+   const own=message.time.match(/^(\d{1,2}):(\d{2})(?:\s*([ap]m))?$/i);
+   if(own){let hour=Number(own[1]);if(own[3])hour=hour%12+(own[3].toLowerCase()==='pm'?12:0);anchoredClock=' '+String(hour).padStart(2,'0')+':'+own[2];}
+  }
+  return label+anchoredClock;
+ }
  if(/^(今天|昨天|前天|(?:星期|周)[一二三四五六日天]|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号])/.test(day))return day+clockText;
  const relative={today:'今天',yesterday:'昨天'}[day.toLowerCase()];
  if(relative)return relative+clockText;

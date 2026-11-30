@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'web/workspace.js'),'utf8');
 const code=source.slice(source.indexOf('const outgoingReceiptCache='),source.indexOf('const monthNumbers='));
-const memory=new Map(),context={console,Date,Map,Set,JSON,
+const memory=new Map(),context={console,Date,Map,Set,JSON,window:{},
  localStorage:{getItem:k=>memory.get(k)||null,setItem:(k,v)=>memory.set(k,v),removeItem:k=>memory.delete(k)}};
 vm.createContext(context);vm.runInContext(code,context);
 const run=code=>vm.runInContext(code,context);
