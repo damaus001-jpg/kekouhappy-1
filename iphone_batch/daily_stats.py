@@ -60,8 +60,40 @@ def replied_numbers_today(root, devices, sent, today=None):
     return replied
 
 
+DETAILED_CHAT_KEYWORDS = ('signal', 'whatsapp')
+
+
+def detailed_chat_hits_today(root, devices, today=None):
+    """Numbers whose walled bubbles TODAY mention Signal/WhatsApp keywords.
+
+    The bubble date is the recorded hit time: hits before today never count,
+    so a number qualifies only when today's walled bubbles carry the keyword.
+    """
+    import re
+    from native_conversation import phone_key
+    from message_archive import conversations
+    today = (today or date.today()).isoformat()
+    pattern = re.compile('|'.join(DETAILED_CHAT_KEYWORDS), re.I)
+    hits = {}
+    for device in devices:
+        for record in conversations(device, Path(root) / 'diagnostics'):
+            number = phone_key(record.get('phone_number') or record.get('contact') or '')
+            if not number or number in hits:
+                continue
+            for message in record.get('messages', []):
+                if message.get('date') != today:
+                    continue
+                if pattern.search(message.get('text') or ''):
+                    # Record the hit moment (bubble clock) for auditing.
+                    hits[number] = message.get('time')
+                    break
+    return hits
+
+
 def daily_stats(root, devices):
     today = date.today()
     sent = sent_numbers_today(root, today)
     replied = replied_numbers_today(root, devices, sent, today)
-    return {'day': today.isoformat(), 'sent_today': len(sent), 'replied_today': len(replied)}
+    detailed = detailed_chat_hits_today(root, devices, today)
+    return {'day': today.isoformat(), 'sent_today': len(sent), 'replied_today': len(replied),
+            'detailed_today': len(detailed)}

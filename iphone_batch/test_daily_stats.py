@@ -93,6 +93,43 @@ class DailyStatsTests(unittest.TestCase):
         self.assertEqual(stats['replied_today'], 1)
         self.assertEqual(stats['day'], today.isoformat())
 
+    def test_detailed_chat_hits_today_counts_todays_keyword_bubbles(self):
+        from daily_stats import detailed_chat_hits_today
+        today = date.today()
+        yesterday = today - timedelta(days=1)
+        self.write('diagnostics/sms-live-a-reading.json', {
+            'device': UDID, 'contact': NUMBER_A, 'phone_number': NUMBER_A,
+            'created': today.isoformat() + 'T09:30:00',
+            'messages': [
+                {'side': 'outgoing', 'text': 'Let us move to Signal.', 'time': '09:00', 'kind': 'text',
+                 'date': today.isoformat(), 'date_label': 'Today 09:00',
+                 'date_source': 'ui_separator', 'date_precision': 'relative-label'},
+            ]})
+        # Yesterday-only hit never counts.
+        self.write('diagnostics/sms-live-b-reading.json', {
+            'device': UDID, 'contact': NUMBER_B, 'phone_number': NUMBER_B,
+            'created': today.isoformat() + 'T09:30:00',
+            'messages': [
+                {'side': 'incoming', 'text': 'WhatsApp me later', 'time': '10:00', 'kind': 'text',
+                 'date': yesterday.isoformat(), 'date_label': 'Yesterday 10:00',
+                 'date_source': 'ui_separator', 'date_precision': 'relative-label'},
+            ]})
+        # Mixed-case WhatsAPP today counts even without today's send.
+        self.write('diagnostics/sms-live-c-reading.json', {
+            'device': UDID, 'contact': '+15550000003', 'phone_number': '+15550000003',
+            'created': today.isoformat() + 'T09:30:00',
+            'messages': [
+                {'side': 'incoming', 'text': 'On WhatsAPP?', 'time': '09:02', 'kind': 'text',
+                 'date': today.isoformat(), 'date_label': 'Today 09:02',
+                 'date_source': 'ui_separator', 'date_precision': 'relative-label'},
+            ]})
+        hits = detailed_chat_hits_today(self.root, [UDID], today)
+        self.assertEqual(sorted(hits), sorted(['+15550000001', '+15550000003']))
+        self.assertEqual(hits['+15550000001'], '09:00')
+        stats = daily_stats(self.root, [UDID])
+        self.assertIn('detailed_today', stats)
+        self.assertEqual(stats['detailed_today'], 2)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1442,12 +1442,14 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
  const dailyStatsRefresh=document.getElementById('daily-stats-refresh');
  if(dailyStatsRefresh){
   dailyStatsRefresh.addEventListener('click',async()=>{
-   const sent=document.getElementById('daily-sent'),replied=document.getElementById('daily-replied');
+   const sent=document.getElementById('daily-sent'),replied=document.getElementById('daily-replied'),
+    detailed=document.getElementById('daily-detailed');
    dailyStatsRefresh.disabled=true;dailyStatsRefresh.textContent='统计中…';
    try{
     const stats=await deviceRequest('/api/daily-stats',{},15000);
     if(sent)sent.textContent=String(stats.sent_today??'—');
     if(replied)replied.textContent=String(stats.replied_today??'—');
+    if(detailed)detailed.textContent=String(stats.detailed_today??'—');
    }catch(error){notice('今日统计读取失败：'+error.message);}
    finally{dailyStatsRefresh.disabled=false;dailyStatsRefresh.textContent='刷新统计';}
   });
