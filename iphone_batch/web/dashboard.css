@@ -263,6 +263,7 @@ body{background-image:radial-gradient(ellipse at 8% 0%,var(--workspace-accent-a0
 #new-sms-task{position:sticky;top:0;z-index:2;flex:none;width:100%;min-height:48px;margin-bottom:5px;padding:7px 3px;border:1px solid #6198ec;border-radius:6px;background:#286bce;color:#fff;box-shadow:inset 0 1px #ffffff20;font-size:12px;line-height:1.35;font-weight:600;text-align:center}
 #new-sms-task span{display:block}#new-sms-task:hover:not(:disabled){background:#347ce3;color:#fff;border-color:#84b6ff}
 #sms-task-list-open{width:100%;min-height:38px;margin:0 0 8px;padding:6px 3px;font-size:12px;line-height:1.25;white-space:normal;word-break:keep-all}
+#daily-stats-open{width:100%;min-height:38px;margin:0 0 8px;padding:6px 3px;font-size:12px;line-height:1.25;white-space:normal;word-break:keep-all}
 .sms-task-list-dialog{width:min(1040px,96vw);max-height:88vh;overflow:auto}
 .sms-task-table-wrap{overflow:auto;max-height:66vh}.sms-task-table{width:100%;border-collapse:collapse;font-size:13px}.sms-task-table th,.sms-task-table td{padding:9px 10px;border-bottom:1px solid #414c37;text-align:left;white-space:nowrap}.sms-task-table th{position:sticky;top:0;background:#242d23}.sms-task-table tr[data-active=true]{background:#30402f}.sms-task-table .task-error{color:#f3a59b;white-space:normal;max-width:340px}.sms-task-table button{padding:5px 9px;font-size:12px}
 .sms-task-table tr.task-expand-row>td{padding:12px 14px;white-space:normal;background:#1d241d}
