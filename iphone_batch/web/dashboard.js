@@ -1459,16 +1459,14 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
    const xFor=i=>data.length<=1?padL+plotW/2:padL+plotW*i/(data.length-1);
    const maxCount=Math.max(1,...data.map(d=>Math.max(d.sent,d.replied,d.detailed)));
    const yCount=v=>padT+plotH-Math.min(v,maxCount)/maxCount*plotH;
-   const yRate=v=>padT+plotH-Math.min(Math.max(v,0),100)/100*plotH;
+   const yRate=v=>padT+plotH-Math.min(Math.max(v,0),60)/60*plotH;
    let html='';
    for(let i=0;i<=4;i++){
     const y=padT+plotH-plotH*i/4;
     html+=`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W-padR}" y2="${y.toFixed(1)}" stroke="rgba(255,255,255,.10)"/>`;
     html+=`<text x="${padL-6}" y="${(y+4).toFixed(1)}" text-anchor="end" font-size="10" fill="#9aa089">${Math.round(maxCount*i/4)}</text>`;
-    html+=`<text x="${W-padR+6}" y="${(y+4).toFixed(1)}" font-size="10" fill="#9aa089">${Math.round(100*i/4)}%</text>`;
+    html+=`<text x="${W-padR+6}" y="${(y+4).toFixed(1)}" font-size="10" fill="#9aa089">${Math.round(60*i/4)}%</text>`;
    }
-   html+=`<text x="${padL-6}" y="${(padT-4).toFixed(1)}" text-anchor="end" font-size="10" fill="#9aa089">数量</text>`;
-   html+=`<text x="${W-padR+6}" y="${(padT-4).toFixed(1)}" font-size="10" fill="#9aa089">比例</text>`;
    data.forEach((d,i)=>{
     const label=statsView==='daily'?`${Number(d.day.slice(5,7))}/${Number(d.day.slice(8,10))}`:(d.label||d.day.slice(5));
     html+=`<text x="${xFor(i).toFixed(1)}" y="${H-8}" text-anchor="middle" font-size="10" fill="#9aa089">${label}</text>`;
