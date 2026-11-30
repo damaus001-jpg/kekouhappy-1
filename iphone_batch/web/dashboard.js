@@ -7,6 +7,8 @@ class GlobalMonitor {
   this.switcher=document.getElementById('current-display-devices');this.switcherSignature='';this.displayOrder=[];
   const taskListButton=document.getElementById('sms-task-list-open');
   if(taskListButton)taskListButton.replaceChildren(document.createTextNode('任务'),document.createElement('br'),document.createTextNode('列表'));
+  const statsEntryButton=document.getElementById('daily-stats-open');
+  if(statsEntryButton)statsEntryButton.replaceChildren(document.createTextNode('今日'),document.createElement('br'),document.createTextNode('统计'));
   this.layoutButton=document.getElementById('monitor-layout');
   this.sizeSlider=document.getElementById('monitor-size');this.sizeLabel=document.getElementById('monitor-size-value');
   this.sizes={};for(const mode of ['single','double'])try{const n=Number(localStorage.getItem('monitor-size-'+mode));if(n>=50&&n<=480)this.sizes[mode]=n;}catch{}
