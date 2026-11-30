@@ -1517,7 +1517,9 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
   }
   statsOpen.addEventListener('click',()=>{if(!statsDialog.open)statsDialog.showModal();void loadStats();});
   statsClose.addEventListener('click',()=>statsDialog.close());
+  statsDialog.addEventListener('close',()=>{try{sessionStorage.setItem('stats-dialog-open',statsDialog.open?'1':'0');}catch(error){}});
   statsRefresh.addEventListener('click',()=>void loadStats());
+  if(sessionStorage.getItem('stats-dialog-open')==='1'){statsDialog.showModal();void loadStats();}
   for(const tab of document.querySelectorAll('.daily-stats-tab')){
    tab.addEventListener('click',()=>{
     statsView=tab.dataset.statsView;
