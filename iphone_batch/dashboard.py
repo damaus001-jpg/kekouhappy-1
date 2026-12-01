@@ -1144,7 +1144,11 @@ def main():
         def _warm_stats_caches():
             try:
                 from daily_stats import warm_caches
+                from message_archive import persist_anchored
                 warm_caches(ROOT / '.device-data')
+                for pattern in ('sms-live-*-reading.json', 'sms-live-*-translated.json'):
+                    for path in (ROOT / '.device-data' / 'diagnostics').glob(pattern):
+                        persist_anchored(path)
             except Exception:
                 pass
         threading.Thread(target=_warm_stats_caches,name='daily-stats-warm',daemon=True).start()

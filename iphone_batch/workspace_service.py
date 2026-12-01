@@ -105,6 +105,12 @@ class WorkspaceService:
         temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
         temp.replace(path)
 
+    def wall_path(self, device, number):
+        """Fixed wall file per device + number (digits), replacing per-capture hashes."""
+        from native_conversation import phone_key
+        digits = ''.join(ch for ch in (phone_key(number or '') or '') if ch.isdigit()) or 'unknown'
+        return self.root/'diagnostics'/(f'sms-live-{device[-8:]}-{digits}.json')
+
     def profile(self, device, identifier):
         conversation = self.conversation(device, identifier)
         messages = [{'id': i, 'side': m['side'], 'text': m['text']} for i,m in enumerate(conversation['messages'])
@@ -286,7 +292,7 @@ class WorkspaceService:
             result['scope'] = scope + '；尚未保证实时完整历史'
             result.update(created=datetime.now().isoformat())
             result.setdefault('scope','当前会话的原生界面遍历，不保证完整历史')
-            path = self.root/'diagnostics'/('sms-live-'+device[-8:]+'-'+uuid.uuid4().hex+'.json')
+            path = self.wall_path(device, result.get('phone_number') or contact)
             self.write(path,result)
             translated = self.translator(path)
             if notification:
@@ -388,7 +394,7 @@ class WorkspaceService:
                      'history_complete': False, 'baseline_complete': True, 'snapshot': snapshot,
                      'scope': scope, 'incremental': {'mode': 'incremental', 'added': added,
                                                   'overlap_confirmed': True}}
-            path = self.root/'diagnostics'/('sms-live-'+device[-8:]+'-'+uuid.uuid4().hex+'.json')
+            path = self.wall_path(device, contact)
             self.write(path, value)
             translated = self.translator(path)
             self._remember_capture(device, contact, translated)
@@ -432,7 +438,7 @@ class WorkspaceService:
                  'snapshot': snapshot, 'scope': scope,
                  'incremental': {'mode': 'visible-only', 'overlap_confirmed': aligned,
                                  'reason': reason}}
-        path = self.root/'diagnostics'/('sms-live-'+device[-8:]+'-'+uuid.uuid4().hex+'.json')
+        path = self.wall_path(device, contact)
         self.write(path, value)
         translated = self.translator(path)
         if aligned:

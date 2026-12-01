@@ -129,6 +129,31 @@ class DailyStatsTests(unittest.TestCase):
         self.assertEqual(this_month['sent'], 1)
         self.assertEqual(this_month['label'], f'{today.year}-{today.month:02d}')
 
+    def test_persist_anchored_writes_back_once(self):
+        from message_archive import conversations, persist_anchored
+        path = self.root / 'diagnostics' / 'sms-live-legacy-reading.json'
+        path.write_text(json.dumps({
+            'device': UDID, 'contact': NUMBER_A, 'phone_number': NUMBER_A,
+            'created': '2026-11-29T11:00:00',
+            'messages': [{'side': 'outgoing', 'text': 'Hi', 'time': '10:26', 'kind': 'text',
+                          'date_label': 'Today 10:26', 'date_source': 'ui_separator',
+                          'date_precision': 'relative-label'}],
+        }, ensure_ascii=False), encoding='utf-8')
+        self.assertTrue(persist_anchored(path))
+        value = json.loads(path.read_text(encoding='utf-8'))
+        self.assertTrue(value['date_anchored'])
+        self.assertEqual(value['messages'][0]['date'], '2026-11-29')
+        self.assertFalse(persist_anchored(path))
+        records = conversations(UDID, self.root / 'diagnostics')
+        self.assertEqual([m['date'] for m in records[0]['messages']], ['2026-11-29'])
+
+    def test_wall_path_fixed_per_device_number(self):
+        from workspace_service import WorkspaceService
+        service = WorkspaceService.__new__(WorkspaceService)
+        service.root = self.root
+        path = service.wall_path(UDID, '+1 (555) 000-0001')
+        self.assertEqual(path.name, f'sms-live-{UDID[-8:]}-15550000001.json')
+
 
 if __name__ == '__main__':
     unittest.main()

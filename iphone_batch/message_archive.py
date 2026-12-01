@@ -37,6 +37,28 @@ def _cached(path, stat, loader):
     return cached
 
 
+def persist_anchored(path):
+    """Backfill relative dates in one saved wall file and write them back once.
+
+    Returns True when the file was rewritten with date_anchored set.
+    """
+    try:
+        value = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError, TypeError):
+        return False
+    if value.get('date_anchored') is True:
+        return False
+    value['messages'] = anchor_saved_messages(value.get('messages', []), value.get('created'))
+    value['date_anchored'] = True
+    try:
+        temp = path.with_suffix('.anchor-tmp')
+        temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+        temp.replace(path)
+        return True
+    except OSError:
+        return False
+
+
 def conversations(device, directory=None):
     directory = Path(directory) if directory else Path(__file__).resolve().parent / '.device-data' / 'diagnostics'
     results = []
@@ -60,7 +82,8 @@ def conversations(device, directory=None):
             if reading and len(reading) >= len(value.get('messages', [])):
                 value['messages'] = reading
         enrich_saved(value)
-        value['messages'] = anchor_saved_messages(value.get('messages', []), value.get('created'))
+        if value.get('date_anchored') is not True:
+            value['messages'] = anchor_saved_messages(value.get('messages', []), value.get('created'))
         results.append({'id': path.stem, 'contact': value['contact'], 'created': value.get('created'),
                         'source': value.get('source', 'saved'), 'phone_number': value.get('phone_number'),
                         'context_fingerprint': value.get('context_fingerprint'),
