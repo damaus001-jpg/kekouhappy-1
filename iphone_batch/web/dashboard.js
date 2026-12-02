@@ -1137,10 +1137,8 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
  const terminal=new Set(['completed','completed_with_errors','failed','uncertain','cancelled']);
  const activeSet=new Set(['running','waiting_for_device','queued','scheduled','paused']);
  const stateLabels={running:'正在发送',waiting_for_device:'等待设备',queued:'即将进行',scheduled:'即将进行',paused:'已暂停',completed:'已完成',completed_with_errors:'部分完成',failed:'失败',uncertain:'待核对',cancelled:'已取消'};
- const itemStateLabels={sent_verified:'已确认发送',sending:'发送中',queued:'未发送',failed:'发送失败',skipped:'结果不明已跳过',cancelled:'已取消',uncertain:'结果不明'};
  const taskListDialog=document.getElementById('sms-task-list-dialog');
  const expandedTasks=new Set(),taskDetails=new Map();
- const taskDetailFilters=new Map();
  let listTimer=0,listFetching=false;
  document.getElementById('sms-task-list-open').addEventListener('click',async()=>{
   taskListDialog.showModal();await refreshTaskList();
@@ -1231,33 +1229,7 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
    deviceRow.append(row);
   }
   wrap.append(deviceRow);
-  const filter=document.createElement('select');filter.className='task-detail-filter';
-  for(const [value,label] of [['all','全部状态'],['sent_verified','已确认'],['failed','失败'],['skipped','跳过'],['unsent','未发送']]){
-   const option=document.createElement('option');option.value=value;option.textContent=label;filter.append(option);
-  }
-  const table=document.createElement('table');table.className='sms-task-table task-detail-table';
-  const head=document.createElement('thead');head.innerHTML='<tr><th>号码</th><th>设备</th><th>状态</th><th>时间/原因</th></tr>';table.append(head);
-  const tbody=document.createElement('tbody');
-  const renderRows=value=>{
-   tbody.replaceChildren();
-   for(const item of task.items||[]){
-    const unsentItem=item.status==='queued'||item.status==='cancelled';
-    const bucket=unsentItem?'unsent':item.status;
-    if(value!=='all'&&bucket!==value)continue;
-    const tr=document.createElement('tr');
-    const num=document.createElement('td');num.textContent=item.number||'';tr.append(num);
-    const dev=document.createElement('td');dev.textContent=deviceName(item.device);tr.append(dev);
-    const st=document.createElement('td');st.textContent=itemStateLabels[item.status]||item.status||'';tr.append(st);
-    const info=document.createElement('td');info.textContent=item.error||item.last_send_at||
-     (item.phase==='waiting_window'?(item.next_compose_at?'等待每日窗口，预计 '+new Date(item.next_compose_at*1000).toLocaleString():'等待每日窗口'):'');tr.append(info);
-    tbody.append(tr);
-   }
-  };
-  filter.addEventListener('change',()=>{taskDetailFilters.set(task.id,filter.value);renderRows(filter.value);});
-  const savedFilter=taskDetailFilters.get(task.id)||'all';
-  filter.value=savedFilter;
-  renderRows(savedFilter);
-  table.append(tbody);wrap.append(filter,table);
+  // 用户于 2026-12-02 指定：展开任务不再逐条展示号码明细表，保留汇总、设备进度与操作按钮。
   const actions=document.createElement('div');actions.className='task-detail-actions';
   const exportUnsent=document.createElement('button');exportUnsent.type='button';exportUnsent.className='secondary';
   exportUnsent.textContent='一键导出未发送号码';
