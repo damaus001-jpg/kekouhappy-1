@@ -4,7 +4,8 @@ class GlobalMonitor {
   Object.assign(this,{pick,menu,refresh,sort});this.visible=true;this.tiles=new Map();this.sequence=0;
   this.grid=document.getElementById('monitor-grid');
   this.section=document.getElementById('global-monitor');
-  this.switcher=document.getElementById('current-display-devices');this.switcherSignature='';this.displayOrder=[];
+  // 实时画面列表栏：实时画面左侧竖排的手机编号按钮栏（DOM 节点 id=current-display-devices）。
+  this.screenListBar=document.getElementById('current-display-devices');this.screenListBarSignature='';this.displayOrder=[];
   const taskListButton=document.getElementById('sms-task-list-open');
   if(taskListButton)taskListButton.replaceChildren(document.createTextNode('任务'),document.createElement('br'),document.createTextNode('列表'));
   const statsEntryButton=document.getElementById('daily-stats-open');
@@ -66,12 +67,13 @@ class GlobalMonitor {
     const heading=document.createElement('span');heading.className='monitor-tile-heading';
     const flip=document.createElement('span');flip.className='monitor-device-flip';
     const number=document.createElement('strong'),backLabel=document.createElement('strong');number.className='monitor-device-front';backLabel.className='monitor-device-back';backLabel.textContent='待跟进';flip.append(number,backLabel);
-    const badge=document.createElement('span');badge.className='monitor-badge';heading.append(flip,badge);
+    const badge=document.createElement('span');badge.className='monitor-badge';
+    const mark=document.createElement('span');mark.className='monitor-mark';mark.hidden=true;heading.append(flip,mark,badge);
     const screen=document.createElement('span');screen.className='monitor-screen';
     const image=document.createElement('img');image.alt='';image.hidden=true;image.draggable=false;
     const placeholder=document.createElement('span');placeholder.className='monitor-placeholder';screen.append(image,placeholder);
     node.append(heading,screen);
-    tile={node,number,flip,backLabel,badge,image,placeholder,nextAt:now+position*1500/Math.max(1,ordered.length),url:null,received:0,pending:null};
+    tile={node,number,flip,backLabel,badge,mark,image,placeholder,nextAt:now+position*1500/Math.max(1,ordered.length),url:null,received:0,pending:null};
     node.addEventListener('click',()=>this.pick(device.udid));
     node.addEventListener('contextmenu',event=>this.menu(event,tile.device,tile.index));
     this.tiles.set(device.udid,tile);
@@ -84,34 +86,54 @@ class GlobalMonitor {
    const hasFollowup=followupCount>0||label.followup===true;
    tile.flip.classList.toggle('has-followup',hasFollowup);
    tile.backLabel.hidden=!hasFollowup;
+   const pendingIm=label.pending_im===true,pendingCard=label.pending_card===true,smsPaused=device.sms_paused===true;
+   tile.node.classList.toggle('pending-im',pendingIm);
+   tile.node.classList.toggle('pending-card',pendingCard);
+   tile.node.classList.toggle('paused-send',smsPaused);
+   tile.mark.textContent=smsPaused?'发送已暂停':(pendingCard?(pendingIm?'待换卡·待解IM':'待换卡'):pendingIm?'待解IM':'');
+   tile.mark.hidden=!tile.mark.textContent;
    const count=device.notifications?.card_count??device.notifications?.items?.length??0;
    tile.badge.textContent=count?String(count):'';tile.badge.hidden=!count;
-   tile.node.title=device.name+' · '+device.udid.slice(-8)+(followupCount?' · 待跟进 '+followupCount:label.followup?' · 待跟进':'')+' · 点击进入操作；右键管理设备';
-   tile.node.setAttribute('aria-label','设备 '+label.number+'，'+(device.ready?'点击进入操作':device.error||'正在准备投屏'));
+   tile.node.title=device.name+' · '+device.udid.slice(-8)+(smsPaused?' · 发送已暂停':'')+(pendingCard?' · 待换卡':'')+(pendingIm?' · 待解IM':'')+(followupCount?' · 待跟进 '+followupCount:label.followup?' · 待跟进':'')+' · 点击进入操作；右键管理设备';
+   tile.node.setAttribute('aria-label','设备 '+label.number+'，'+(smsPaused?'发送已暂停，':(pendingCard?(pendingIm?'待换卡、待解IM':'待换卡'):pendingIm?'待解IM':''))+(device.ready?'，点击进入操作':(device.error||'正在准备投屏')));
    this.updateState(tile,now);this.grid.append(tile.node);
   });
   this.updateSize();
-  this.syncDeviceSwitcher();
+  this.syncScreenListBar();
  }
- syncDeviceSwitcher(){
-  if(!this.switcher)return;
+ syncScreenListBar(){
+  if(!this.screenListBar)return;
   const entries=this.displayOrder.filter(({device})=>{
    const tile=this.tiles.get(device.udid);return !!(tile?.url&&device.ready);
   });
-  const signature=[this.selected||'',...entries.map(({device,label})=>device.udid+':'+label.number)].join('|');
-  if(signature===this.switcherSignature)return;
+  const signature=[this.selected||'',...entries.map(({device,label})=>device.udid+':'+label.number+(label.pending_im===true?':im':'')+(label.pending_card===true?':card':'')+(device.sms_paused===true?':paused':''))].join('|');
+  if(signature===this.screenListBarSignature)return;
   const newSmsButton=document.getElementById('new-sms-task');
   const taskListButton=document.getElementById('sms-task-list-open');
   const statsButton=document.getElementById('daily-stats-open');
-  this.switcherSignature=signature;this.switcher.replaceChildren();this.switcher.hidden=false;
-  if(newSmsButton)this.switcher.append(newSmsButton);
-  if(taskListButton)this.switcher.append(taskListButton);
-  if(statsButton)this.switcher.append(statsButton);
-  for(const {device,label} of entries){
+  this.screenListBarSignature=signature;this.screenListBar.replaceChildren();this.screenListBar.hidden=false;
+  if(newSmsButton)this.screenListBar.append(newSmsButton);
+  if(taskListButton)this.screenListBar.append(taskListButton);
+  if(statsButton)this.screenListBar.append(statsButton);
+  for(const {device,index,label} of entries){
    const button=document.createElement('button');button.type='button';button.className='current-display-device';
-   button.textContent=label.number;button.title='切换到 '+label.number;button.setAttribute('aria-pressed',String(device.udid===this.selected));
+   if(label.pending_im===true)button.classList.add('pending-im');
+   if(label.pending_card===true)button.classList.add('pending-card');
+   if(device.sms_paused===true)button.classList.add('paused-send');
+   button.textContent=label.number;
+   button.title='切换到 '+label.number+(device.sms_paused===true?' · 发送已暂停':'')+(label.pending_card===true?' · 待换卡':'')+(label.pending_im===true?' · 待解IM':'');
+   button.setAttribute('aria-pressed',String(device.udid===this.selected));
+   button.setAttribute('aria-haspopup','menu');
    if(device.udid===this.selected)button.classList.add('current');
-   button.addEventListener('click',()=>this.pick(device.udid));this.switcher.append(button);
+   button.addEventListener('click',()=>this.pick(device.udid));
+   button.addEventListener('contextmenu',event=>this.menu(event,device,index));
+   button.addEventListener('keydown',event=>{
+    if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){
+     const bounds=button.getBoundingClientRect();
+     this.menu({preventDefault:()=>event.preventDefault(),clientX:bounds.left,clientY:bounds.bottom},device,index);
+    }
+   });
+   this.screenListBar.append(button);
   }
  }
  updateState(tile,now){
@@ -147,7 +169,7 @@ class GlobalMonitor {
    if(!(blob instanceof Blob)||blob.type!=='image/jpeg'||blob.size>1024*1024)return;
    const previous=tile.url;tile.url=URL.createObjectURL(blob);tile.image.src=tile.url;tile.image.hidden=false;
    if(previous)URL.revokeObjectURL(previous);
-   this.syncDeviceSwitcher();
+   this.syncScreenListBar();
    tile.received=Date.now();this.updateState(tile,tile.received);return;
   }
  }
@@ -550,9 +572,18 @@ function showDeviceMenu(event,device,index){
  rebootButton.disabled=reconnectButton.disabled||device.readonly;
  rebootButton.textContent=device.reconnecting&&device.reconnect_operation==='reboot'?'正在重启手机…':'重启此手机…';
  rebootButton.title='重启这台手机，开机后工作台会自动重新连接。';
- const followup=deviceLabel(device,index).followup;
- document.getElementById('device-context-followup').setAttribute('aria-checked',String(followup));
- document.getElementById('device-context-none').setAttribute('aria-checked',String(!followup));
+ const label=deviceLabel(device,index);
+ document.getElementById('device-context-followup').setAttribute('aria-checked',String(label.followup));
+ document.getElementById('device-context-none').setAttribute('aria-checked',String(!label.followup));
+ document.getElementById('device-context-pending-im').setAttribute('aria-checked',String(label.pending_im===true));
+ document.getElementById('device-context-pending-card').setAttribute('aria-checked',String(label.pending_card===true));
+ const pauseSendButton=document.getElementById('device-context-pause-send');
+ pauseSendButton.hidden=!(device.sms_task_active===true);
+ if(!pauseSendButton.hidden){
+  const smsPaused=device.sms_paused===true;
+  pauseSendButton.textContent=smsPaused?'继续当前设备自动发送':'暂停当前设备自动发送';
+  pauseSendButton.setAttribute('aria-checked',String(smsPaused));
+ }
  const bounds=deviceMenu.getBoundingClientRect();
  deviceMenu.style.left=Math.max(4,Math.min(event.clientX,window.innerWidth-bounds.width-4))+'px';
  deviceMenu.style.top=Math.max(4,Math.min(event.clientY,window.innerHeight-bounds.height-4))+'px';
@@ -612,6 +643,24 @@ for(const [id,followup] of [['device-context-followup',true],['device-context-no
   const target=deviceMenuTarget;closeDeviceMenu();if(target)setDeviceFollowup(target.device,followup);
  });
 }
+for(const [id,key] of [['device-context-pending-im','pending_im'],['device-context-pending-card','pending_card']]){
+ document.getElementById(id).addEventListener('click',()=>{
+  const target=deviceMenuTarget;closeDeviceMenu();if(!target)return;
+  const label=deviceLabel(target.device,target.index);
+  setDeviceMark(target.device,{[key]:!label[key]});
+ });
+}
+document.getElementById('device-context-pause-send').addEventListener('click',async()=>{
+ const target=deviceMenuTarget;closeDeviceMenu();if(!target)return;
+ const device=target.device,pausing=!(device.sms_paused===true);
+ const label=deviceLabel(device,target.index).number;
+ notice('设备 '+label+' 正在'+(pausing?'暂停':'继续')+'自动发送…');
+ try{
+  await deviceRequest('/api/sms-tasks/active/device-'+(pausing?'pause':'resume'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({device:device.udid})});
+  notice('设备 '+label+' 已'+(pausing?'暂停':'继续')+'自动发送');
+  await refresh();
+ }catch(error){notice('设备 '+label+' 操作未完成：'+error.message);}
+});
 followupControl.addEventListener('change',()=>{
  const context=contactFollowupContext();
  if(!context)return;
@@ -779,11 +828,19 @@ function deviceLabel(device,index){
  let saved=null;
  try{saved=JSON.parse(localStorage.getItem(deviceLabelKey(device))||'null');}catch{}
  return {number:typeof saved?.number==='string'&&saved.number.trim()?saved.number:device.number||String(index+1).padStart(2,'0'),
-  followup:typeof saved?.followup==='boolean'?saved.followup:saved?.remark==='待跟进'||device.followup===true};
+  followup:typeof saved?.followup==='boolean'?saved.followup:saved?.remark==='待跟进'||device.followup===true,
+  pending_im:typeof saved?.pending_im==='boolean'?saved.pending_im:device.pending_im===true,
+  pending_card:typeof saved?.pending_card==='boolean'?saved.pending_card:device.pending_card===true};
 }
 function setDeviceFollowup(device,followup){
  const label=deviceLabel(device,latest.indexOf(device));
  try{localStorage.setItem(deviceLabelKey(device),JSON.stringify({...label,followup}));}
+ catch{notice('保存失败，请允许此页面使用本地存储后重试。');return;}
+ render(latest,active);
+}
+function setDeviceMark(device,changes){
+ const label=deviceLabel(device,latest.indexOf(device));
+ try{localStorage.setItem(deviceLabelKey(device),JSON.stringify({...label,...changes}));}
  catch{notice('保存失败，请允许此页面使用本地存储后重试。');return;}
  render(latest,active);
 }

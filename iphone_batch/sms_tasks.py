@@ -441,6 +441,22 @@ class SmsTaskRunner:
             self._save(job)
             return self._public(job)
 
+    def active_device_status(self):
+        """Return {udid: paused} for the currently running task's devices."""
+        with self.lock:
+            job = self.jobs.get(self.active_id) if self.active_id else None
+            if not job or job.get("status") not in ("running", "waiting_for_device"):
+                return {}
+            paused = set(job.get("paused_devices") or ())
+            return {row["udid"]: row["udid"] in paused for row in job.get("devices", [])}
+
+    def active_identifier(self):
+        with self.lock:
+            job = self.jobs.get(self.active_id) if self.active_id else None
+            if not job or job.get("status") not in ("running", "waiting_for_device"):
+                return None
+            return job.get("id")
+
     def resume_paused(self, identifier):
         """Resume a paused task: keep receipts and uncertain markers, queue the rest."""
         with self.lock:

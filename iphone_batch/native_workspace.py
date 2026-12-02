@@ -230,7 +230,10 @@ async def compose_toolbar(service):
     else:
         from native_foreground import lock_sms_audit_target, looks_like_status_bar
         captions = [row.get('caption') or '' for row in footer.get('raw_elements', [])] if footer else []
-        if not captions or all(looks_like_status_bar(caption) for caption in captions):
+        # An empty caption is a stuck audit focus too: the scanner can return a
+        # single blank element (event_timeout) while the focus sits outside
+        # MobileSMS. Treat blank/status-bar-only observations the same way.
+        if not captions or all(not caption.strip() or looks_like_status_bar(caption) for caption in captions):
             try:
                 if await lock_sms_audit_target(service):
                     for _attempt in range(3):

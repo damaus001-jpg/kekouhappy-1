@@ -684,6 +684,7 @@ def main():
             rows=[]
             current_devices=list(devices)
             readiness=[viewer_ready_cached(device) for device in current_devices]
+            sms_pause_map=sms_task_runner.active_device_status()
             for device,ready in zip(current_devices,readiness):
                 try:notifications=notification_monitor.snapshot(device['udid']) if notification_monitor is not None else {'state':'disabled','items':[],'card_count':0,'enabled':False}
                 except KeyError:notifications={'state':'waiting','items':[],'card_count':0,'enabled':False}
@@ -695,6 +696,8 @@ def main():
                              'enabled':connection_allowed(device, enabled),
                              'readonly':device['udid'] in readonly,
                              'sms_task_busy':sms_device_busy(device['udid']),
+                             'sms_task_active':device['udid'] in sms_pause_map,
+                             'sms_paused':sms_pause_map.get(device['udid'], False),
                              **reconnects.snapshot(device['udid']),
                              **input_readiness_snapshot(device['udid']), 'trust_pending':device['udid'] in trust_pending,
                              'unread_badge':unread_badge_monitor.snapshot(device['udid']) if unread_badge_monitor is not None
@@ -727,6 +730,29 @@ def main():
                     return self.respond(400,{'error':str(exc)})
                 except Exception:
                     return self.respond(503,{'error':'短信任务未创建，请刷新设备状态后重试；没有发送短信'})
+            if self.path in ('/api/sms-tasks/active/device-pause','/api/sms-tasks/active/device-resume'):
+                try:
+                    identifier=sms_task_runner.active_identifier()
+                    if identifier is None:raise ValueError('当前没有正在运行的短信任务')
+                    length=int(self.headers.get('Content-Length','0'))
+                    if not 0<length<=1024:raise ValueError('无效请求')
+                    self.connection.settimeout(15)
+                    body=json.loads(self.rfile.read(length))
+                    if not isinstance(body,dict):raise ValueError('无效请求')
+                    device=body.get('device')
+                    if not device:raise ValueError('缺少设备')
+                    task=sms_task_runner.snapshot(identifier)
+                    if device not in {row['udid'] for row in task.get('devices',[])}:
+                        raise ValueError('任务中不存在该设备')
+                    pausing=self.path.endswith('/device-pause')
+                    if not pausing:
+                        target=next((row for row in devices if row['udid']==device),None)
+                        if target is None:raise ValueError('任务设备已不存在')
+                        require_control(target)
+                        return self.respond(200,sms_task_runner.resume_device(identifier,device))
+                    return self.respond(200,sms_task_runner.pause_device(identifier,device))
+                except ValueError as exc:
+                    return self.respond(400,{'error':str(exc)})
             if self.path.startswith('/api/sms-tasks/') and self.path.endswith('/resume'):
                 try:
                     identifier=self.path.removeprefix('/api/sms-tasks/').removesuffix('/resume')
