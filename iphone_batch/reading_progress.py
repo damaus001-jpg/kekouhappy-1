@@ -24,12 +24,9 @@ def visible_messages(checks, messages=None, *, reverse=False):
         if separator:
             date = separator
         parsed = known.get(check['occurrence'], check.get('messages') or [])
-        if not parsed and caption.startswith('Message, ') and caption not in EMPTY:
-            text = caption[len('Message, '):]
-            if text not in ('Button', 'Image', 'Button, Image', 'Image, Button'):
-                parsed = [{'side': 'unknown', 'text': text, 'time': None, 'kind': 'text',
-                           'reading_pending': True, 'occurrence': check['occurrence'],
-                           'element_id': check['event'].get('platform_identifier')}]
+        # 用户于 2026-12-02 指出：输入框草稿的 caption 也是 "Message, 文字…"，
+        # 与链接预览共用前缀。草稿不是消息，绝不上墙；未解析的预览保持
+        # 在 unclassified 里供后续核对，不再伪装成气泡。
         for message in parsed:
             row = {**date, **deepcopy(message)}
             row.setdefault('occurrence', check['occurrence'])

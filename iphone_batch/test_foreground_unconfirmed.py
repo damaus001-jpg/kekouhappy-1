@@ -42,12 +42,14 @@ class UnconfirmedReadingTests(unittest.TestCase):
         self.responses.append(value)
         return self.reader.tick(self.body, 'one', 'base')
 
-    def test_unconfirmed_long_read_is_visible_without_overwriting_confirmed_history(self):
+    def test_unconfirmed_long_read_stays_wall_aligned_without_overwriting_confirmed_history(self):
+        # 用户于 2026-12-02 指定：阅读区与墙上气泡同源。未确认的长读取
+        # 不再顶进阅读区，避免“阅读区 7 条、墙上 4 条”分裂。
         result = self.tick(observation(self.full, complete=False))
         self.assertEqual(result['phase'], 'unconfirmed')
-        self.assertEqual(len(result['conversations'][0]['messages']), len(self.full))
+        self.assertEqual(len(result['conversations'][0]['messages']), len(self.old))
         self.assertEqual(len(self.service.ledger.load('one', NUMBER)['messages']), 3)
-        self.assertEqual(len(self.reader._records('one', NUMBER)[0]['messages']), len(self.full))
+        self.assertEqual(len(self.reader._records('one', NUMBER)[0]['messages']), len(self.old))
 
     def test_two_attempts_stop_unchanged_full_reads_even_when_tail_size_and_handles_change(self):
         self.tick(observation(self.full, complete=False))
@@ -70,7 +72,8 @@ class UnconfirmedReadingTests(unittest.TestCase):
         self.body = {'client': 'new-client', 'generation': 1}
         self.responses.append({'found': True, 'phone_number': NUMBER})
         result = self.reader.probe(self.body, 'one', 'base')
-        self.assertEqual(len(result['conversations'][0]['messages']), len(self.full))
+        # 同源后阅读区与墙一致：显示已确认的 3 条，未确认长窗口保留待补。
+        self.assertEqual(len(result['conversations'][0]['messages']), len(self.old))
         self.tick(observation(self.old, stamp='new-session-handles'), advance=10)
         self.assertEqual(self.calls.count('auto_read'), 1)
 

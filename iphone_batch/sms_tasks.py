@@ -326,8 +326,8 @@ class SmsTaskRunner:
                     'due_at':job.get('due_at'),'total':len(items),'sent':len(sent),'failed':len(failed),
                     'detailed':detailed,'new':len(sent)-detailed,
                     'failed_numbers':[{'number':i.get('number'),'device':i.get('device'),'error':i.get('error')} for i in failed]})
-        priority={'running':0,'waiting_for_device':0,'queued':0,'paused':0,'scheduled':1}
-        rows.sort(key=lambda row:(priority.get(row['status'],2),-(_epoch(row.get('due_at')) if row['status']=='scheduled' else _epoch(row.get('created_at')))))
+        # 用户于 2026-12-02 指定：任务列表按创建日期倒序，最新任务排最上。
+        rows.sort(key=lambda row: -_epoch(row.get('created_at')))
         return rows
 
     @staticmethod

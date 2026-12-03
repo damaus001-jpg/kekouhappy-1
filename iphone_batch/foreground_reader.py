@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 from message_archive import conversations
-from message_ledger import append_verified_window, key
+from message_ledger import append_verified_window, key, window_overlaps
 from pairing_patch import PhoneTrustRequired
 
 
@@ -75,6 +75,7 @@ class ReadingState:
     verified_at: float = 0
     expand: bool = False
     attempts: int = 0
+    fill_retries: int = 0
     unconfirmed_fingerprint: str | None = None
     unconfirmed_window: list = field(default_factory=list)
 
@@ -478,10 +479,28 @@ class ForegroundReader:
                 state.attempts = 0 if confirmed else state.attempts + 1
                 state.unconfirmed_fingerprint = None if confirmed else result.get('fingerprint')
                 state.unconfirmed_window = [] if confirmed else [dict(m) for m in messages]
-                state.needs_read = not confirmed
-                if state.attempts >= 2:
+                if confirmed:
+                    # A confirmed overlap is a checkpoint; stop refilling.
+                    state.fill_retries = 0
                     state.needs_read = False
-                state.retry_at = self.clock() + (0 if confirmed else 10)
+                elif (state.fill_retries > 0 or result.get('quick') or not history
+                      or (not (persisted or {}).get('overlap_confirmed')
+                          and not window_overlaps(history, messages))):
+                    # Fill-up phase: the quick pass walled only the visible
+                    # bubbles, or the ledger lost contact with the phone
+                    # (no overlapping keys at all). Retry the complete read a
+                    # few times with a growing backoff; repeated/overlapping
+                    # windows are rejected by the ledger, so stop after three
+                    # attempts instead of spinning. (User 2026-12-02/03.)
+                    state.fill_retries += 1
+                    state.needs_read = state.fill_retries < 3
+                else:
+                    # Existing unresolved-window behaviour: one expanded retry
+                    # and then fall back to tail waiting.
+                    state.needs_read = True
+                    if state.attempts >= 2:
+                        state.needs_read = False
+                state.retry_at = self.clock() + (0 if confirmed else min(45, 5 + 5 * max(state.fill_retries, state.attempts)))
                 state.verified_at = self.clock()
                 state.fingerprint = None
                 if result.get('quick'):

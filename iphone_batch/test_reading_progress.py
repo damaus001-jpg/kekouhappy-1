@@ -7,27 +7,25 @@ from reading_progress import ReadingProgress, load_progress, visible_messages
 
 
 class ReadingProgressTests(unittest.TestCase):
-    def test_existing_unconfirmed_archive_exposes_recognized_body_without_rewriting(self):
+    def test_composer_draft_is_not_walled(self):
+        # 用户于 2026-12-02 指出：输入框草稿的 caption 与链接预览共用
+        # "Message, 文字…" 前缀，但草稿不是消息，不得上墙。
         from message_archive import conversations
         value = {'device': 'test-device', 'contact': '+1234', 'messages': [], 'bounded_complete': False,
                  'incremental': {'overlap_confirmed': False}, 'traversal': {'rounds': [{
                      'summary': {'direction': 'down'}, 'messages': [], 'node_checks': [
-                         {'occurrence': 1, 'messages': [], 'event': {'caption': 'Message, Readable body'}}]}]}}
+                         {'occurrence': 1, 'messages': [], 'event': {'caption': 'Message, Draft body'}}]}]}}
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / 'old-reading.json'
             path.write_text(json.dumps(value), encoding='utf-8')
             rows = conversations('test-device', root)[0]['messages']
-            self.assertEqual(rows[0]['text'], 'Readable body')
-            self.assertTrue(rows[0]['reading_pending'])
+            self.assertEqual(rows, [])
             self.assertEqual(json.loads(path.read_text())['messages'], [])
 
-    def test_partial_body_is_visible_without_inventing_sender_or_time(self):
-        check = {'occurrence': 1, 'messages': [], 'event': {'caption': 'Message, Identified text'}}
+    def test_composer_draft_is_not_walled_directly(self):
+        check = {'occurrence': 1, 'messages': [], 'event': {'caption': 'Message, Draft body'}}
         rows = visible_messages([check])
-        self.assertEqual(rows[0]['text'], 'Identified text')
-        self.assertEqual(rows[0]['side'], 'unknown')
-        self.assertIsNone(rows[0]['time'])
-        self.assertTrue(rows[0]['reading_pending'])
+        self.assertEqual(rows, [])
 
     def test_reverse_read_prepends_older_observations_and_preserves_receipt(self):
         newest = {'side': 'outgoing', 'text': 'New', 'time': '10:00', 'kind': 'text', 'occurrence': 2}

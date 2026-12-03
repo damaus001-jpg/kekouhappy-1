@@ -9,8 +9,24 @@ import uuid
 DATE_FIELDS = ('date_label', 'date', 'date_precision', 'date_year', 'date_source')
 
 
+def normalize_time(value):
+    """Compare AX timestamps without invisible space-width differences."""
+    if not isinstance(value, str):
+        return value
+    import re
+    return re.sub(r'[\u202f\u200f\u200e\u00a0\u2009\u200a\u200b]', ' ', value).strip()
+
+
 def key(message):
     return (message.get('side'), message.get('text'), message.get('kind', 'text'))
+
+
+def window_overlaps(history, window):
+    """True when the window shares any contiguous key suffix with history."""
+    old, new = list(map(key, history)), list(map(key, window))
+    return any(old[-size:] == new[i:i + size]
+               for size in range(1, min(len(old), len(new), 8) + 1)
+               for i in range(len(new) - size + 1))
 
 
 def append_window(history, window):
@@ -77,11 +93,16 @@ def append_verified_window(history, window, *, skip_known_attachments=True):
         end = positions[0]+size
         if end > len(old) or old[-end:] != new[:end]:
             return unmatched()
+        # 用户于 2026-12-02 指出重复上墙：窗口前插段里只要出现墙上已有
+        # 的消息，就说明本次窗口含重复读取，拒绝合并（挂起核对），
+        # 绝不把重复气泡再前插上墙。
+        if any(entry in old for entry in new[:positions[0]]):
+            return unmatched()
         for before, after in zip(history[-end:], window[:end]):
             # AX times can verify subsequent AX occurrences. Database times are
             # UTC and must not be compared with an assumed phone timezone.
             timestamp = before.get('time')
-            if timestamp and 'T' not in timestamp and timestamp != after.get('time'):
+            if timestamp and 'T' not in timestamp and normalize_time(timestamp) != normalize_time(after.get('time')):
                 return unmatched()
         refreshed = deepcopy(history)
         for saved, observed in zip(refreshed[-end:], window[:end]):

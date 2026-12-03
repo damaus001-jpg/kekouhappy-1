@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from unittest.mock import patch
-from message_ledger import MessageLedger, append_window
+from message_ledger import MessageLedger, append_window, append_verified_window, normalize_time
 from workspace_service import WorkspaceService
 
 
@@ -11,6 +11,17 @@ def message(text):
 
 
 class LedgerTests(unittest.TestCase):
+    def test_invisible_time_width_differences_do_not_block_verified_append(self):
+        old = [{'side': 'incoming', 'text': 'A', 'time': '2:26\u202fPM', 'kind': 'text'},
+               {'side': 'incoming', 'text': 'B', 'time': '2:34\u202fPM', 'kind': 'text'}]
+        new = [{'side': 'incoming', 'text': 'A', 'time': '2:26 PM', 'kind': 'text'},
+               {'side': 'incoming', 'text': 'B', 'time': '2:34 PM', 'kind': 'text'},
+               {'side': 'incoming', 'text': 'C', 'time': '3:00 PM', 'kind': 'text'}]
+        merged, aligned = append_verified_window(old, new)
+        self.assertTrue(aligned)
+        self.assertEqual([m['text'] for m in merged], ['A', 'B', 'C'])
+        self.assertEqual(normalize_time('2:26\u202fPM'), '2:26 PM')
+
     def test_append_preserves_repeated_messages(self):
         old = list(map(message, ['A', 'Okay', 'Okay', 'B']))
         merged, aligned = append_window(old, list(map(message, ['Okay', 'Okay', 'B', 'C'])))

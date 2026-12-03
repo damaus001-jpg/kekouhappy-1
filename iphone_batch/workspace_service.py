@@ -425,7 +425,10 @@ class WorkspaceService:
         saved = self.ledger.commit(device, contact, keep_history, window, aligned, snapshot, pending,
             baseline_complete=bool((prior or {}).get('baseline_complete')),
             conversation_id=(prior or {}).get('conversation_id'))
-        display_messages = saved['messages'] if aligned else (current.get('reading_messages') or window)
+        # 用户于 2026-12-02 指定：阅读区与墙上气泡同源。未确认的窗口不再
+        # 直接顶进阅读区，避免“阅读区 7 条、墙上 4 条”的分裂；补齐对齐后
+        # 两边一起更新。
+        display_messages = saved['messages'] if aligned else keep_history
         scope = f'本轮已识别并显示 {len(display_messages)} 条；'
         if aligned:
             scope += f'累计保存 {len(display_messages)} 条。'

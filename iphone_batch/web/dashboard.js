@@ -1300,7 +1300,7 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
    for(const row of body.querySelectorAll('tr[data-task-id]'))rows.set(row.dataset.taskId,row);
    const expandRows=new Map();
    for(const row of body.querySelectorAll('tr.task-expand-row[data-expand-for]'))expandRows.set(row.dataset.expandFor,row);
-   const seen=new Set(),ordered=[];
+   const seen=new Set(),seenExpanded=new Set(),ordered=[];
    for(const task of result.tasks){
     seen.add(task.id);
     const unsent=Math.max(0,(task.total||0)-(task.sent||0)-(task.failed||0));
@@ -1351,11 +1351,12 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
       expandRow.dataset.detailKey='';
      }
      ordered.push(expandRow);
+     seenExpanded.add(task.id);
     }
    }
    for(const row of ordered)body.append(row);
    for(const [id,row] of rows)if(!seen.has(id))row.remove();
-   for(const [id,row] of expandRows)if(!seen.has(id))row.remove();
+   for(const [id,row] of expandRows)if(!seenExpanded.has(id))row.remove();
    empty.hidden=result.tasks.length>0;
    if(wrap)wrap.scrollTop=scrollTop;
   }catch(error){empty.hidden=false;empty.textContent='任务列表暂不可用：'+error.message;}

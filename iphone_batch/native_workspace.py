@@ -230,10 +230,26 @@ async def compose_toolbar(service):
     else:
         from native_foreground import lock_sms_audit_target, looks_like_status_bar
         captions = [row.get('caption') or '' for row in footer.get('raw_elements', [])] if footer else []
+        # 用户于 2026-12-03 指定：信息列表上误开的上下文菜单会挡住底部
+        # 工具条（设备 03/14 均因此失败）。读到 Dismiss context menu 就
+        # 直接按下它关闭菜单，再重试底部扫描。
+        dismiss = next((row for row in (footer.get('raw_elements', []) if footer else [])
+                        if row and 'Dismiss context menu' in (row.get('caption') or '')), None)
+        if dismiss is not None and dismiss.get('platform_identifier'):
+            try:
+                await service.perform_press(bytes.fromhex(dismiss['platform_identifier']))
+                await asyncio.sleep(.6)
+                for _attempt in range(3):
+                    footer = await read_message_footer(service)
+                    if footer['page_type'] == 'message_list' and footer['compose_available']:
+                        break
+                    await asyncio.sleep(.5)
+            except Exception:
+                footer = None
         # An empty caption is a stuck audit focus too: the scanner can return a
         # single blank element (event_timeout) while the focus sits outside
         # MobileSMS. Treat blank/status-bar-only observations the same way.
-        if not captions or all(not caption.strip() or looks_like_status_bar(caption) for caption in captions):
+        elif not captions or all(not caption.strip() or looks_like_status_bar(caption) for caption in captions):
             try:
                 if await lock_sms_audit_target(service):
                     for _attempt in range(3):

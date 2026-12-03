@@ -17,6 +17,23 @@ TITLE_MARKERS = (
 )
 
 
+async def ensure_audit_focus(service):
+    """Recover a stuck AX audit focus before a complete read.
+
+    A short reverse scan that returns no readable captions means the audit
+    focus sits outside MobileSMS (blank element or event timeout). Lock the
+    audit target once and keep going; the read itself still owns its budget.
+    """
+    try:
+        result = await scan(service, limit=4, seconds=3, settle=0, reverse=True)
+        captions = [i.caption or '' for i in result]
+        if any(caption.strip() for caption in captions):
+            return True
+        return await lock_sms_audit_target(service)
+    except Exception:
+        return False
+
+
 async def run_foreground(service, action, options):
     """Let the worker release AX monitoring before its parent terminates it."""
     owner = asyncio.current_task()
@@ -32,6 +49,7 @@ async def run_foreground(service, action, options):
         if action == 'auto_probe':
             return await probe_title(service, recover_first=options.get('recover_first', False))
         if action == 'auto_read':
+            await ensure_audit_focus(service)
             from ax_conversation import capture_conversation
             return await capture_conversation(service, options)
         if action == 'auto_sent_tail':

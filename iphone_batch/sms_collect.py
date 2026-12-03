@@ -65,6 +65,12 @@ def parse_records(records):
         if side is None:
             unclassified.append(record)
             continue
+        # 用户于 2026-12-02 指出：回复引用块的 caption 也会带上联系人和时间
+        # （如 "+1 (313) 982-2197, Reply Preview, Mark 47 , 12:12"），但引用
+        # 不是消息，不得上墙。
+        if content.startswith(('Reply Preview, ', 'Reply, ')):
+            unclassified.append(record)
+            continue
         messages.append({'sequence': len(messages) + 1, 'side': side,
                          'time': match[1], 'text': content,
                          'kind': 'attachment' if content == 'Includes picture' else 'text',
