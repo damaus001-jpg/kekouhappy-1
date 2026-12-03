@@ -137,6 +137,10 @@ function mergeReadingRows(existing,incoming,{progress=false}={}){
  }
  // An incomplete window never erases known history. Show newly observed bodies
  // without collapsing genuine repeated occurrences inside the incoming window.
+ // 用户于 2026-12-03 指出：progress 窗口与已确认历史无法唯一对齐时，旧逻辑
+ // 做并集把重复气泡留在阅读区（手机 4 条、阅读区 7 条）。对齐失败时保持
+ // 已确认历史不变，等后端保存结果作为权威数据刷新，不再追加。
+ if(progress)return existing;
  return existing.concat(incoming.filter(row=>!existing.some(old=>readingRowsMatch(old,row)))
   .map(row=>({...row,reading_key:readingRowKey(row)})));
 }
@@ -350,7 +354,8 @@ async function loadWorkspace(device,force=false,preferred=null){
    (sameDevice?savedConversations.find(c=>c.phone_number===previousConversation?.phone_number)?.id:null)||savedConversations[0]?.id||null;
   const selected=savedConversations.find(c=>c.id===currentConversationId);
   const sameContact=sameDevice&&selected&&selected.phone_number===previousConversation?.phone_number;
-  if(sameContact)selected.messages=mergeReadingRows(previousConversation.messages,selected.messages);
+  // 阅读区与墙上同源：后端已保存记录是权威数据，旧内存渲染不参与合并，
+  // 避免历史合并残留（用户 2026-12-03：手机 4 条、阅读区 7 条）无法收敛。
   renderConversation({preserveInput:!!sameContact});
  }catch(e){if(revision===workspaceRevision)notice('记录读取失败：'+e.message);}
 }

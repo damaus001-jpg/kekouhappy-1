@@ -308,7 +308,9 @@ else {
   const records=result.conversations||[];
   if(result.phase==='identified'&&!records.length&&currentConversation)return;
   const sameContact=records[0]&&String(currentConversation?.phone_number||'').replace(/\D/g,'')===String(records[0].phone_number||'').replace(/\D/g,'');
-  if(sameContact)records[0]={...records[0],messages:mergeReadingRows(currentConversation.messages,records[0].messages)};
+  // 阅读区与墙上同源：后端保存结果即权威数据，直接替换旧渲染。
+  // 旧逻辑把当前渲染与后端记录合并，历史残留（手机 4 条、阅读区 7 条）
+  // 会一直被保留（用户 2026-12-03 实机反馈）。
   if(result.confirmed_receipt_id){
    readingOutgoingRows(workspaceDevice,result.phone_number,records[0]?.messages||[]);
    saveOutgoingReceipts(workspaceDevice,result.phone_number,

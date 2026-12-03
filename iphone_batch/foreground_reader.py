@@ -11,6 +11,7 @@ from pathlib import Path
 from message_archive import conversations
 from message_ledger import append_verified_window, key, window_overlaps
 from pairing_patch import PhoneTrustRequired
+from wall_timing import WallTiming
 
 
 class ReadingCancelled(Exception):
@@ -86,6 +87,7 @@ class ForegroundReader:
         self._native_injected = native is not None
         self.native = native or (lambda device, action, base, options, cancelled:
                                 run_native(service.root, device, action, base, options, cancelled))
+        self.timing = WallTiming(self.service.root)
         self.lock = threading.RLock()
         self.states, self.cancelled_generations = {}, {}
         self._session_lock = threading.RLock()
@@ -271,11 +273,13 @@ class ForegroundReader:
             if cancelled():
                 raise ReadingCancelled()
             client, generation = self.identity(body)
+            identify_started = self.clock()
             if self._native_injected:
                 result = self.native(device, 'auto_probe', base, options, cancelled)
             else:
                 result = self._ensure_session(client, device, generation, cancelled).call(
                     'auto_probe', options, cancelled)
+            identify_elapsed = self.clock() - identify_started
             if cancelled():
                 raise ReadingCancelled()
             if not result.get('found'):
@@ -289,8 +293,11 @@ class ForegroundReader:
                 state.unconfirmed_window = [dict(m) for m in prior['last_window']]
                 state.attempts = 2
                 state.needs_read = False
+            self.timing.record(event='identify', device=device, number=state.number,
+                               seconds=round(identify_elapsed, 3))
             return {'phase': 'identified', 'phone_number': state.number,
-                    'conversations': self._records(device, state.number), 'next_seconds': .3}
+                    'conversations': self._records(device, state.number), 'next_seconds': .3,
+                    'timings': {'identify_seconds': round(identify_elapsed, 3)}}
         except PhoneTrustRequired as error:
             return {'phase': 'cancelled'} if cancelled() else {'phase': 'trust_required', 'message': str(error)}
         except ReadingCancelled:
@@ -329,11 +336,13 @@ class ForegroundReader:
             history = (prior or {}).get('messages', [])
             options = {'phone_number': number, 'history': history[-80:], 'expected_text': expected}
             client, generation = self.identity(body)
+            read_started = self.clock()
             if self._native_injected:
                 result = self.native(device, 'auto_sent_tail', base, options, cancelled)
             else:
                 result = self._ensure_session(client, device, generation, cancelled).call(
                     'auto_sent_tail', options, cancelled)
+            read_elapsed = self.clock() - read_started
             if cancelled():
                 raise ReadingCancelled()
             if result.get('changed') or result.get('phone_number') != number:
@@ -363,8 +372,12 @@ class ForegroundReader:
                 state.verified_at = self.clock()
             if cancelled():
                 raise ReadingCancelled()
+            save_timings = (saved.get('timings') or {}) if isinstance(saved, dict) else {}
+            self.timing.record(event='send_save', device=device, number=number,
+                               read_seconds=round(read_elapsed, 3), save=save_timings)
             return {'phase': 'send_saved', 'phone_number': number, 'after_send': True,
-                    'conversations': self._records(device, number, saved['conversation_id'])}
+                    'conversations': self._records(device, number, saved['conversation_id']),
+                    'timings': {'read_seconds': round(read_elapsed, 3), 'save': save_timings}}
         except ReadingCancelled:
             return {'phase': 'cancelled'}
         except PhoneTrustRequired as error:
@@ -407,10 +420,12 @@ class ForegroundReader:
             if not reading and state.attempts >= 2 and state.unconfirmed_window:
                 options['tail_limit'] = 1
             client, generation = self.identity(body)
+            read_started = self.clock()
             if self._native_injected:
                 result = self.native(device, action, base, options, cancelled)
             else:
                 result = self._ensure_session(client, device, generation, cancelled).call(action, options, cancelled)
+            read_elapsed = self.clock() - read_started
             if cancelled():
                 raise ReadingCancelled()
             if result.get('input_active'):
@@ -511,8 +526,14 @@ class ForegroundReader:
                     state.retry_at = self.clock() + 5
             if cancelled():
                 raise ReadingCancelled()
+            save_timings = (saved.get('timings') or {}) if isinstance(saved, dict) else {}
+            self.timing.record(event='wall', device=device, number=state.number, action=action,
+                               phase='saved' if confirmed else 'unconfirmed',
+                               quick=bool(result.get('quick')),
+                               read_seconds=round(read_elapsed, 3), save=save_timings)
             response = {'phase': 'saved' if confirmed else 'unconfirmed', 'phone_number': state.number,
-                        'scope': saved['scope'], 'next_seconds': 2}
+                        'scope': saved['scope'], 'next_seconds': 2,
+                        'timings': {'read_seconds': round(read_elapsed, 3), 'save': save_timings}}
             if confirmed or not history:
                 response['conversations'] = self._records(device, state.number)
             elif (prior or {}).get('conversation_id'):

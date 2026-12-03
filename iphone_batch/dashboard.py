@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 import controller
 from workspace_access import AccessVerifier, HEADER, signed_opener
 from cpu_metrics import create_cpu_reader
+from device_marks import DeviceMarks
 
 ROOT = Path(__file__).resolve().parent
 
@@ -599,6 +600,7 @@ def main():
                     udid,f"http://127.0.0.1:{target['port']}",unit_path)
     sms_task_runner=SmsTaskRunner(ROOT/'.device-data',sms_task_devices,
                                   deliver_sms_task_unit,stopping,device_activity=set_sms_device_busy)
+    device_marks=DeviceMarks(ROOT/'.device-data')
 
     cpu_usage = CpuUsage()
     from foreground_reader import ForegroundReader
@@ -662,6 +664,8 @@ def main():
                     return self.respond(200, daily_stats(ROOT / '.device-data', [d['udid'] for d in devices]))
                 except (OSError, ValueError, TypeError):
                     return self.respond(200, {'day': None, 'sent_today': 0, 'replied_today': 0})
+            if parsed.path == '/api/device-marks':
+                return self.respond(200, device_marks.snapshot())
             if parsed.path == '/api/contact-profile':
                 query = parse_qs(parsed.query)
                 device = query.get('device', [''])[0]
@@ -708,6 +712,14 @@ def main():
         def do_POST(self):
             if not self.allowed():
                 return self.respond(403,{'error':'请从授权客户端打开短信工作台'})
+            if self.path == '/api/device-marks':
+                try:
+                    length=int(self.headers.get('Content-Length','0'))
+                    if not 0<length<=1*1024*1024:raise ValueError('标记数据为空或过大')
+                    body=json.loads(self.rfile.read(length).decode('utf-8'))
+                    return self.respond(200,device_marks.replace(body))
+                except ValueError:
+                    return self.respond(400,{'error':'标记数据保存失败，请刷新页面后重试'})
             if self.path == '/api/sms-tasks':
                 try:
                     length=int(self.headers.get('Content-Length','0'))

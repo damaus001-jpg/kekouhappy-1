@@ -667,8 +667,7 @@ followupControl.addEventListener('change',()=>{
  const records=contactFollowups(context.device);
  if(followupControl.checked)records[context.key]={followup:true,contact:currentConversation.contact,
   phone_number:context.key.startsWith('phone:')?'+'+context.key.slice(6):null};else delete records[context.key];
- try{localStorage.setItem(contactFollowupStorageKey(context.device),JSON.stringify(records));}
- catch{notice('保存失败，请允许此页面使用本地存储后重试。');syncContactFollowup();return;}
+ if(!persistDeviceFollowups(context.device,records)){syncContactFollowup();return;}
  render(latest,active);
 });
 document.addEventListener('pointerdown',event=>{if(!deviceMenu.contains(event.target))closeDeviceMenu();},true);
@@ -697,9 +696,53 @@ function positionReadingCards(){
 document.getElementById('followup-panel').addEventListener('toggle',positionReadingCards);
 window.addEventListener('resize',positionReadingCards);
 document.addEventListener('scroll',positionReadingCards,true);
+// 状态标记后端持久化：升级安装包、更换浏览器入口或皮卡丘 webview 存储重建都不再丢。
+// localStorage 仅作为本地缓存；后端可用时以后端为准。
+const backendMarks={labels:{},followups:{},loaded:false,dirty:false};
+let backendMarksTimer=0;
+function scheduleBackendMarksSave(){
+ if(devicePreview)return;
+ clearTimeout(backendMarksTimer);
+ backendMarksTimer=setTimeout(async()=>{
+  try{
+   await deviceRequest('/api/device-marks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:1,labels:backendMarks.labels,followups:backendMarks.followups})});
+   backendMarks.dirty=false;
+  }catch(error){notice('标记已保存在本页，但同步到后台失败：'+error.message);}
+ },400);
+}
+async function loadBackendMarks(){
+ if(devicePreview)return;
+ try{
+  const server=await deviceRequest('/api/device-marks',{},6000);
+  const labels=(server&&typeof server.labels==='object'&&server.labels)||{};
+  const followups=(server&&typeof server.followups==='object'&&server.followups)||{};
+  let migrated=false;
+  try{
+   for(let index=0;index<localStorage.length;index++){
+    const key=localStorage.key(index);if(!key)continue;
+    if(key.startsWith('iphone-device-label:device:')){
+     const udid=key.slice('iphone-device-label:device:'.length);
+     if(!labels[udid]){const saved=JSON.parse(localStorage.getItem(key)||'null');if(saved&&typeof saved==='object'){labels[udid]=saved;migrated=true;}}
+    }else if(key.startsWith('iphone-contact-followups:device:')){
+     const udid=key.slice('iphone-contact-followups:device:'.length);
+     if(!followups[udid]){const saved=JSON.parse(localStorage.getItem(key)||'null');if(saved&&typeof saved==='object'&&!Array.isArray(saved)){followups[udid]=saved;migrated=true;}}
+    }
+   }
+  }catch{}
+  backendMarks.labels={...labels,...backendMarks.labels};
+  backendMarks.followups={...followups,...backendMarks.followups};
+  backendMarks.loaded=true;
+  if(migrated||backendMarks.dirty){backendMarks.dirty=true;scheduleBackendMarksSave();}
+  refresh();
+ }catch{backendMarks.loaded=true;refresh();}
+}
 function deviceLabelKey(device){return 'iphone-device-label:'+(devicePreview?'preview:':'device:')+device.udid;}
 function contactFollowupStorageKey(device){return 'iphone-contact-followups:'+(devicePreview?'preview:':'device:')+device.udid;}
 function contactFollowups(device){
+ if(!devicePreview&&backendMarks.loaded){
+  const remote=backendMarks.followups[device.udid];
+  if(remote&&typeof remote==='object'&&!Array.isArray(remote))return remote;
+ }
  try{
   const saved=JSON.parse(localStorage.getItem(contactFollowupStorageKey(device))||'{}');
   return saved&&typeof saved==='object'&&!Array.isArray(saved)?saved:{};
@@ -826,22 +869,36 @@ function loadPreviewContacts(device){
 }
 function deviceLabel(device,index){
  let saved=null;
- try{saved=JSON.parse(localStorage.getItem(deviceLabelKey(device))||'null');}catch{}
+ if(!devicePreview&&backendMarks.loaded){
+  const remote=backendMarks.labels[device.udid];
+  if(remote&&typeof remote==='object')saved=remote;
+ }
+ if(!saved)try{saved=JSON.parse(localStorage.getItem(deviceLabelKey(device))||'null');}catch{}
  return {number:typeof saved?.number==='string'&&saved.number.trim()?saved.number:device.number||String(index+1).padStart(2,'0'),
   followup:typeof saved?.followup==='boolean'?saved.followup:saved?.remark==='待跟进'||device.followup===true,
   pending_im:typeof saved?.pending_im==='boolean'?saved.pending_im:device.pending_im===true,
   pending_card:typeof saved?.pending_card==='boolean'?saved.pending_card:device.pending_card===true};
 }
+function persistDeviceLabel(device,label){
+ try{localStorage.setItem(deviceLabelKey(device),JSON.stringify(label));}
+ catch{notice('保存失败，请允许此页面使用本地存储后重试。');return false;}
+ if(!devicePreview&&device.udid){backendMarks.labels[device.udid]=label;backendMarks.dirty=true;scheduleBackendMarksSave();}
+ return true;
+}
+function persistDeviceFollowups(device,records){
+ try{localStorage.setItem(contactFollowupStorageKey(device),JSON.stringify(records));}
+ catch{notice('保存失败，请允许此页面使用本地存储后重试。');return false;}
+ if(!devicePreview&&device.udid){backendMarks.followups[device.udid]=records;backendMarks.dirty=true;scheduleBackendMarksSave();}
+ return true;
+}
 function setDeviceFollowup(device,followup){
  const label=deviceLabel(device,latest.indexOf(device));
- try{localStorage.setItem(deviceLabelKey(device),JSON.stringify({...label,followup}));}
- catch{notice('保存失败，请允许此页面使用本地存储后重试。');return;}
+ if(!persistDeviceLabel(device,{...label,followup}))return;
  render(latest,active);
 }
 function setDeviceMark(device,changes){
  const label=deviceLabel(device,latest.indexOf(device));
- try{localStorage.setItem(deviceLabelKey(device),JSON.stringify({...label,...changes}));}
- catch{notice('保存失败，请允许此页面使用本地存储后重试。');return;}
+ if(!persistDeviceLabel(device,{...label,...changes}))return;
  render(latest,active);
 }
 function editDevice(device,index){
@@ -858,8 +915,7 @@ document.getElementById('device-label-form').addEventListener('submit',event=>{
  const error=document.getElementById('device-label-error');
  if(!number||number.length>16){error.textContent='编号必填，最多 16 字。';return;}
  const label=deviceLabel(editingDevice,latest.indexOf(editingDevice));
- try{localStorage.setItem(deviceLabelKey(editingDevice),JSON.stringify({...label,number}));}
- catch{error.textContent='保存失败，请允许此页面使用本地存储后重试。';return;}
+ if(!persistDeviceLabel(editingDevice,{...label,number})){error.textContent='保存失败，请允许此页面使用本地存储后重试。';return;}
  document.getElementById('device-label-dialog').close();editingDevice=null;
  render(latest,active);
 });
@@ -1038,7 +1094,7 @@ async function refreshCpuUsage(){
  finally{cpuRefreshing=false;}
 }
 async function refresh(){if(devicePreview){showCpuUsage(null);render(previewDevices,previewSelection);return;}const revision=selectionRevision;try{const j=await deviceRequest('/api/state',{cache:'no-store'},8000);const serviceError=document.getElementById('device-service-error');if(serviceError){serviceError.textContent=j.device_discovery_error||'';serviceError.hidden=!j.device_discovery_error;}if(!busy&&revision===selectionRevision)render(j.devices,j.selected??j.active,j.active);}catch(e){notice('管理页面连接中断');}}
-refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInterval(refreshCpuUsage,3000);}
+refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(refresh,2000);setInterval(refreshCpuUsage,3000);}
 
 // New-message tasks: browser storage restores unfinished form input; submission
 // creates a durable backend task, which sends now or at the selected local time.
@@ -1046,6 +1102,7 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
  const dialog=document.getElementById('new-sms-dialog'),form=document.getElementById('new-sms-form');
  const get=id=>document.getElementById('new-sms-'+id);
  const storageKey='iphone-new-sms-task-draft:v1';
+ const textLibraryKey='iphone-new-sms-text-library:v1';
  let imported=null,devices={},fileRevision=0,inflight=false,saveTimer=0;
  const status=(message,error=false)=>{get('status').textContent=message;get('status').dataset.error=String(error);};
  function normalize(value){
@@ -1387,9 +1444,10 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
    }
   }
   fileRevision++;get('file').value='';showImport();renderDevices();updateTiming();
+  if(!draft?.version&&!get('texts').value){try{const savedLibrary=JSON.parse(localStorage.getItem(textLibraryKey)||'null');if(savedLibrary&&Array.isArray(savedLibrary.texts))get('texts').value=savedLibrary.texts.join('\n');}catch{}}
   get('text-count').textContent=texts().length+' 条';
   get('timezone').textContent='本地时区：'+Intl.DateTimeFormat().resolvedOptions().timeZone;
-  status(draft?'已恢复上次未提交的配置。':'导入号码、填写正文并选择设备。');
+  status(draft?'已恢复上次未提交的配置。':(get('texts').value.trim()?'已保留上次短信文本库，可直接复用或修改。':'导入号码、填写正文并选择设备。'));
   get('submit').disabled=false;inflight=false;
   dialog.showModal();
  }
@@ -1467,6 +1525,7 @@ refresh();refreshCpuUsage();if(!devicePreview){setInterval(refresh,2000);setInte
   try{
    const task=await deviceRequest('/api/sms-tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)},20000);
    const removed=(task.removed_duplicates||[]).length;
+   try{library.length?localStorage.setItem(textLibraryKey,JSON.stringify({texts:library,savedAt:new Date().toISOString()})):localStorage.removeItem(textLibraryKey);}catch{}
    resetForm();dialog.close();
    notice((startMode==='scheduled'?'定时发送任务已保存；到时会自动执行。':startMode==='daily_window'?'每日窗口任务已保存；只在所选时段发送，未发完次日继续。':'立即发送任务已创建，后台开始执行。')+
     (removed?` 已自动剔除 ${removed} 个今天已发送过的号码（未重复发送）。`:'')+'请在任务列表查看进度。');

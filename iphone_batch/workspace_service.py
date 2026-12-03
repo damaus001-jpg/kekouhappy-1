@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 
 from message_archive import conversations, archive_reading
@@ -404,6 +405,7 @@ class WorkspaceService:
 
     def _save_visible_capture(self, device, contact, identity, current, prior, reason=None):
         """Show the live viewport immediately; never start a database backup here."""
+        began = time.monotonic()
         window = current.get('messages') or []
         if not window:
             raise ValueError('当前会话没有可显示的气泡，已保存记录未更改')
@@ -414,6 +416,7 @@ class WorkspaceService:
             merged, aligned = append_verified_window(history, window)
         else:
             merged, aligned = window, True
+        merge_elapsed = time.monotonic() - began
         if not aligned and not reason:
             reason = '当前气泡与已有历史无法唯一衔接'
         uncertain = bool(reason or current.get('unclassified') or not current.get('context_fingerprint'))
@@ -425,6 +428,7 @@ class WorkspaceService:
         saved = self.ledger.commit(device, contact, keep_history, window, aligned, snapshot, pending,
             baseline_complete=bool((prior or {}).get('baseline_complete')),
             conversation_id=(prior or {}).get('conversation_id'))
+        commit_elapsed = time.monotonic() - began
         # 用户于 2026-12-02 指定：阅读区与墙上气泡同源。未确认的窗口不再
         # 直接顶进阅读区，避免“阅读区 7 条、墙上 4 条”的分裂；补齐对齐后
         # 两边一起更新。
@@ -443,13 +447,21 @@ class WorkspaceService:
                                  'reason': reason}}
         path = self.wall_path(device, contact)
         self.write(path, value)
+        write_elapsed = time.monotonic() - began
         translated = self.translator(path)
+        archive_elapsed = time.monotonic() - began
         if aligned:
             self._remember_capture(device, contact, translated)
+        total_elapsed = time.monotonic() - began
+        timings = {'save_total': round(total_elapsed, 4), 'merge': round(merge_elapsed, 4),
+                   'commit': round(commit_elapsed - merge_elapsed, 4),
+                   'write': round(write_elapsed - commit_elapsed, 4),
+                   'archive': round(archive_elapsed - write_elapsed, 4),
+                   'remember': round(total_elapsed - archive_elapsed, 4)}
         return {'conversation_id': Path(translated['output']).stem, 'contact': identity['contact'],
                 'phone_number': contact, 'message_count': len(display_messages), 'scope': scope,
                 'history_complete': False, 'baseline_complete': value['baseline_complete'],
-                'mode': 'visible-only', 'added': len(window)}
+                'mode': 'visible-only', 'added': len(window), 'timings': timings}
 
     def capture_complete(self, device, base, *, expected_contact=None, reason='manual-full'):
         with self.phone_lock:
