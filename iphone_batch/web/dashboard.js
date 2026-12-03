@@ -1141,13 +1141,53 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
   }
  }
  function windowMode(){return form.querySelector('[name=new-sms-start-mode]:checked').value==='daily_window';}
+ const clampNumber=(value,min,max)=>Math.max(min,Math.min(max,value));
+ function windowMinutes(){
+  const start=get('window-start').value,end=get('window-end').value;
+  if(!start||!end)return 420;
+  const [sh,sm]=start.split(':').map(Number),[eh,em]=end.split(':').map(Number);
+  const total=eh*60+em-(sh*60+sm);
+  return total>0?total:420;
+ }
+ // 用户于 2026-12-03 指定：每日窗口的主要人工设置是起止时间；
+ // 平均间隔/σ/每小时上限按号码数与设备数自动生成，仍可手动修改。
+ function autoWindowParams(){
+  if(!windowMode())return;
+  captureDevices();
+  const numberCount=imported?.numbers?.length||0;
+  const deviceCount=Object.values(devices).filter(value=>value.selected).length;
+  if(!numberCount||!deviceCount)return;
+  const perDevice=Math.ceil(numberCount/deviceCount);
+  const meanMinutes=clampNumber(Math.round(windowMinutes()/perDevice),1,120);
+  get('interval-mean').value=String(meanMinutes);
+  get('sigma').value='0.45';
+  get('per-hour').value=String(clampNumber(Math.ceil(60/meanMinutes)+1,1,60));
+  updateWindowPlan();
+ }
+ function updateWindowPlan(){
+  const plan=document.getElementById('new-sms-window-plan');
+  if(!plan||!windowMode()){if(plan)plan.hidden=true;return;}
+  captureDevices();
+  const numberCount=imported?.numbers?.length||0;
+  const deviceCount=Object.values(devices).filter(value=>value.selected).length;
+  if(!numberCount||!deviceCount){plan.hidden=true;return;}
+  const minutes=windowMinutes();
+  const meanMinutes=clampNumber(Math.round(Number(get('interval-mean').value)||1),1,120);
+  const perHour=clampNumber(Math.round(Number(get('per-hour').value)||10),1,60);
+  const estimate=Math.min(numberCount,Math.floor(minutes/meanMinutes)*deviceCount);
+  const cap=Math.min(numberCount,Math.ceil(minutes/60)*perHour*deviceCount);
+  plan.hidden=false;
+  plan.textContent='预计每天可发约 '+estimate+' 条（硬上限 '+cap+' 条）；号码 '+numberCount+' 个，'+
+   (estimate>=numberCount?'当天窗口内可发完。':'当天发不完，剩余次日窗口继续。');
+ }
  function saveLocalDraft(){
   captureDevices();
   const currentDevices=Object.fromEntries(Object.entries(devices).filter(([id])=>latest.some(device=>device.udid===id)));
   const draft={version:1,name:get('name').value,imported,texts:texts(),devices:currentDevices,
    concurrency:Number(get('concurrency').value),startMode:form.querySelector('[name=new-sms-start-mode]:checked').value,
    startLocal:get('start-at').value,schedule:{windowStart:get('window-start').value,windowEnd:get('window-end').value,
-    intervalMean:Number(get('interval-mean').value),sigma:Number(get('sigma').value),perHour:Number(get('per-hour').value)},
+    intervalMean:Number(get('interval-mean').value),sigma:Number(get('sigma').value),perHour:Number(get('per-hour').value),
+    startDate:get('window-start-date').value},
    savedAt:new Date().toISOString(),status:'draft'};
   try{localStorage.setItem(storageKey,JSON.stringify(draft));}catch{}
  }
@@ -1189,7 +1229,7 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
    ?'每日窗口模式下忽略上方间隔，按任务级平均间隔与 σ 计算，各台独立计时。'
    :'从本条发送动作起，等待该设备下一次新建；等待期间其他设备继续运行。最小值与最大值相同即为固定间隔。';
   get('submit').textContent=scheduled?'保存定时发送':windowed?'保存每日窗口任务':'立即发送';
-  renderDevices();
+  renderDevices();updateWindowPlan();
  };
  const terminal=new Set(['completed','completed_with_errors','failed','uncertain','cancelled']);
  const activeSet=new Set(['running','waiting_for_device','queued','scheduled','paused']);
@@ -1424,6 +1464,7 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
   imported=null;devices={};get('texts').value='';get('min').value='15';get('max').value='25';get('concurrency').value='2';
   get('window-start').value='06:00';get('window-end').value='13:00';get('interval-mean').value='7';get('sigma').value='0.45';get('per-hour').value='10';
   const now=new Date(),tomorrow=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1,6),z=n=>String(n).padStart(2,'0');
+  get('window-start-date').value=now.getFullYear()+'-'+z(now.getMonth()+1)+'-'+z(now.getDate());
   get('name').value='短信任务 '+now.getFullYear()+'-'+z(now.getMonth()+1)+'-'+z(now.getDate())+'-'+z(now.getHours())+'-'+z(now.getMinutes());
   get('start-at').value=tomorrow.getFullYear()+'-'+z(tomorrow.getMonth()+1)+'-'+z(tomorrow.getDate())+'T06:00';
   form.querySelector('[name=new-sms-start-mode][value=immediate]').checked=true;
@@ -1438,6 +1479,7 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
    if(draft.schedule&&typeof draft.schedule==='object'){
     if(draft.schedule.windowStart)get('window-start').value=draft.schedule.windowStart;
     if(draft.schedule.windowEnd)get('window-end').value=draft.schedule.windowEnd;
+    if(draft.schedule.startDate&&draft.schedule.startDate>=get('window-start-date').value)get('window-start-date').value=draft.schedule.startDate;
     if(Number.isFinite(draft.schedule.intervalMean))get('interval-mean').value=String(draft.schedule.intervalMean);
     if(Number.isFinite(draft.schedule.sigma))get('sigma').value=String(draft.schedule.sigma);
     if(Number.isFinite(draft.schedule.perHour))get('per-hour').value=String(draft.schedule.perHour);
@@ -1456,6 +1498,8 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
   get('texts').value='';get('name').value='';get('min').value='15';get('max').value='25';get('concurrency').value='2';
   get('start-at').value='';form.querySelector('[name=new-sms-start-mode][value=immediate]').checked=true;
   get('window-start').value='06:00';get('window-end').value='13:00';get('interval-mean').value='7';get('sigma').value='0.45';get('per-hour').value='10';
+  const resetNow=new Date(),zr=n=>String(n).padStart(2,'0');
+  get('window-start-date').value=resetNow.getFullYear()+'-'+zr(resetNow.getMonth()+1)+'-'+zr(resetNow.getDate());
   try{localStorage.removeItem(storageKey);}catch{}
   showImport();renderDevices();updateTiming();
   get('text-count').textContent='0 条';
@@ -1466,11 +1510,15 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
  dialog.addEventListener('close',()=>{fileRevision++;clearTimeout(saveTimer);});
  form.addEventListener('input',scheduleLocalDraftSave);
  form.addEventListener('change',scheduleLocalDraftSave);
- form.querySelectorAll('[name=new-sms-start-mode]').forEach(input=>input.addEventListener('change',updateTiming));
+ form.querySelectorAll('[name=new-sms-start-mode]').forEach(input=>input.addEventListener('change',()=>{updateTiming();if(windowMode())autoWindowParams();}));
  form.querySelector('.new-sms-file-button').addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();get('file').click();}});
  get('texts').addEventListener('input',()=>{get('text-count').textContent=texts().length+' 条';});
- get('select-all').addEventListener('click',()=>{for(const row of get('devices').querySelectorAll('[data-device]')){const input=row.querySelector('input[type=checkbox]');input.checked=row.dataset.ready==='true'&&!input.disabled;}scheduleLocalDraftSave();});
- get('select-none').addEventListener('click',()=>{get('devices').querySelectorAll('input[type=checkbox]').forEach(input=>{input.checked=false;});scheduleLocalDraftSave();});
+ get('window-start').addEventListener('change',()=>{if(windowMode())autoWindowParams();});
+ get('window-end').addEventListener('change',()=>{if(windowMode())autoWindowParams();});
+ get('interval-mean').addEventListener('input',updateWindowPlan);
+ get('per-hour').addEventListener('input',updateWindowPlan);
+ get('select-all').addEventListener('click',()=>{for(const row of get('devices').querySelectorAll('[data-device]')){const input=row.querySelector('input[type=checkbox]');input.checked=row.dataset.ready==='true'&&!input.disabled;}scheduleLocalDraftSave();if(windowMode())autoWindowParams();});
+ get('select-none').addEventListener('click',()=>{get('devices').querySelectorAll('input[type=checkbox]').forEach(input=>{input.checked=false;});scheduleLocalDraftSave();if(windowMode())autoWindowParams();});
  get('apply-interval').addEventListener('click',()=>{
   const min=Number(get('min').value),max=Number(get('max').value);
   if(!Number.isInteger(min)||!Number.isInteger(max)||min<1||max<min||max>86400){status('请输入有效间隔：1–86400 秒，最大值不能小于最小值。',true);return;}
@@ -1489,6 +1537,7 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
    const parsed=parseNumbers(text);
    if(revision!==fileRevision||!dialog.open)return;
    imported={name:file.name,importedAt:new Date().toISOString(),...parsed};showImport();
+   if(windowMode())autoWindowParams();
    status(parsed.numbers.length?'号码已导入，原 TXT 不变。':'未找到有效号码，请检查文件内容。',!parsed.numbers.length);scheduleLocalDraftSave();
   }catch{if(revision===fileRevision)status('文件读取失败，请检查文件编码或重新选择。',true);}
  });
@@ -1510,13 +1559,15 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
   if(startMode==='immediate'&&selected.some(([id])=>!ready.has(id))){status('立即发送所选设备必须已就绪；设备恢复画面后重试，或改为定时发送。',true);return;}
   let schedule=null;
   if(startMode==='daily_window'){
-   const windowStart=get('window-start').value,windowEnd=get('window-end').value;
+   const windowStart=get('window-start').value,windowEnd=get('window-end').value,startDate=get('window-start-date').value;
+   const nowCheck=new Date(),zn=n=>String(n).padStart(2,'0'),todayValue=nowCheck.getFullYear()+'-'+zn(nowCheck.getMonth()+1)+'-'+zn(nowCheck.getDate());
+   if(!startDate||startDate<todayValue){status('每日窗口开始日期必须为今天或之后的日期。',true);return;}
    if(!windowStart||!windowEnd||windowStart>=windowEnd){status('请设置有效的每日窗口：结束时间必须晚于开始时间。',true);return;}
    const intervalMean=Number(get('interval-mean').value),perHour=Number(get('per-hour').value),sigma=Number(get('sigma').value);
    if(!Number.isInteger(intervalMean)||intervalMean<1||intervalMean>120){status('平均间隔须为 1–120 分钟。',true);return;}
    if(![0.35,0.45,0.60].includes(sigma)){status('间隔波动 σ 档位无效。',true);return;}
    if(!Number.isInteger(perHour)||perHour<1||perHour>60){status('每小时上限须为 1–60 条。',true);return;}
-   schedule={windowStart,windowEnd,intervalMean:intervalMean*60,sigma,perHour};
+   schedule={windowStart,windowEnd,intervalMean:intervalMean*60,sigma,perHour,startDate};
   }
   const taskDevices=Object.fromEntries(selected.map(([id,value])=>[id,{min:value.min,max:value.max}]));
   const payload={name:get('name').value.trim(),numbers:imported.numbers,texts:library,devices:taskDevices,concurrency,startMode,

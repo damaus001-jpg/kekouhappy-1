@@ -691,7 +691,8 @@ class DailyWindowSmsTaskTests(unittest.TestCase):
                 "startAt": None, "timezone": None, "schedule": self.SCHEDULE}
         snapshot = self.runner.create(body)
         self.assertEqual(snapshot["status"], "queued")
-        self.assertEqual(snapshot["schedule"], self.SCHEDULE)
+        expected_schedule = dict(self.SCHEDULE, start_date=datetime.now().astimezone().date().isoformat())
+        self.assertEqual(snapshot["schedule"], expected_schedule)
         self.assertEqual({row["udid"] for row in snapshot["devices"]}, {"U1", "U2"})
         self.assertTrue(all("recent_sends" not in row for row in snapshot["devices"]))
         self.assertNotIn("window_offset", snapshot["devices"][0])

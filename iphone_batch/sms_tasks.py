@@ -65,7 +65,7 @@ def _validate_schedule(body):
     """
     schedule = body.get("schedule")
     if not isinstance(schedule, dict) or set(schedule) - {"window_start", "window_end",
-                                                          "interval_mean", "sigma", "per_hour"}:
+                                                          "interval_mean", "sigma", "per_hour", "start_date"}:
         raise ValueError("每日窗口参数无效")
     window_start = schedule.get("window_start")
     window_end = schedule.get("window_end")
@@ -78,6 +78,18 @@ def _validate_schedule(body):
         raise ValueError("每日窗口时间格式无效") from None
     if start >= end:
         raise ValueError("每日窗口结束时间必须晚于开始时间（暂不支持跨零点窗口）")
+    start_date = schedule.get("start_date")
+    if start_date is not None:
+        if not isinstance(start_date, str):
+            raise ValueError("每日窗口开始日期无效")
+        try:
+            first_day = datetime.strptime(start_date, "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("每日窗口开始日期格式无效") from None
+        if first_day < datetime.fromtimestamp(time.time()).astimezone().date():
+            raise ValueError("每日窗口开始日期不能早于今天")
+    else:
+        start_date = datetime.fromtimestamp(time.time()).astimezone().date().isoformat()
     interval_mean = schedule.get("interval_mean")
     if type(interval_mean) is not int or not 30 <= interval_mean <= 7200:
         raise ValueError("平均间隔须为 30–7200 秒")
@@ -88,7 +100,8 @@ def _validate_schedule(body):
     if type(per_hour) is not int or not 1 <= per_hour <= 60:
         raise ValueError("每小时最多条数须为 1–60")
     return {"window_start": window_start, "window_end": window_end,
-            "interval_mean": interval_mean, "sigma": float(sigma), "per_hour": per_hour}
+            "interval_mean": interval_mean, "sigma": float(sigma), "per_hour": per_hour,
+            "start_date": start_date}
 
 
 class SmsTaskRunner:
@@ -234,6 +247,22 @@ class SmsTaskRunner:
             schedule = _validate_schedule(body)
         elif body.get("schedule") is not None:
             raise ValueError("非每日窗口任务不应包含窗口参数")
+        # 用户于 2026-12-03 指定：每日窗口任务是常用的当日唯一模式——
+        # 当天已有活动中的每日窗口任务时，当日不允许再创建其它任务。
+        today_window = datetime.now().astimezone().date()
+        active_states = ("queued", "scheduled", "waiting_for_device", "running", "paused")
+        for existing in self.jobs.values():
+            existing_schedule = existing.get("schedule")
+            if not existing_schedule or existing.get("status") not in active_states:
+                continue
+            try:
+                start_day = datetime.strptime(existing_schedule.get("start_date") or "", "%Y-%m-%d").date()
+            except ValueError:
+                start_day = datetime.fromisoformat((existing.get("created_at") or "")[:10]).date() \
+                    if len(existing.get("created_at") or "") >= 10 else today_window
+            if start_day <= today_window:
+                raise ValueError('当日已有每日窗口任务「' + str(existing.get("name") or "未命名") +
+                                 '」正在活动；当天只能运行这一个任务。请先取消该任务，或等它完成后，再创建其它任务')
         selected = []
         current = self.device_lookup()
         for udid, interval in devices.items():
@@ -607,16 +636,25 @@ class SmsTaskRunner:
         self._run_device_queue(identifier, device)
 
     def _window_epochs(self, schedule, now=None):
-        """Today's [start, end] and tomorrow's start in local wall-clock time."""
+        """Today's [start, end] and the next window start in local wall-clock time.
+
+        A window with a future ``start_date`` waits until that date; the
+        first window is ``start_date``'s own [start, end] pair.
+        """
         local = datetime.fromtimestamp(time.time() if now is None else now).astimezone()
+        try:
+            first_day = datetime.strptime(schedule.get("start_date") or "", "%Y-%m-%d").date()
+        except ValueError:
+            first_day = local.date()
+        day = max(local.date(), first_day)
 
-        def day_epoch(day, hhmm):
+        def day_epoch(target, hhmm):
             hour, minute = map(int, hhmm.split(":"))
-            return datetime.combine(day, datetime.strptime(hhmm, "%H:%M").time()).astimezone().timestamp()
+            return datetime.combine(target, datetime.strptime(hhmm, "%H:%M").time()).astimezone().timestamp()
 
-        return (day_epoch(local.date(), schedule["window_start"]),
-                day_epoch(local.date(), schedule["window_end"]),
-                day_epoch(local.date() + timedelta(days=1), schedule["window_start"]))
+        return (day_epoch(day, schedule["window_start"]),
+                day_epoch(day, schedule["window_end"]),
+                day_epoch(day + timedelta(days=1), schedule["window_start"]))
 
     def _lognormal_delay(self, schedule):
         """Sample one interval from a lognormal with the configured mean and sigma."""
