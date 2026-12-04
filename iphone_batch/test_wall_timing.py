@@ -8,6 +8,32 @@ from wall_timing import WallTiming
 
 
 class WallTimingTests(unittest.TestCase):
+    def test_browser_outcome_records_timing_without_conversation_content(self):
+        with tempfile.TemporaryDirectory() as root:
+            timing = WallTiming(root)
+            timing.record_presentation('one', {'attempt_id': 'attempt-1', 'outcome': 'presented',
+                'elapsed_ms': 1432, 'source': 'progress', 'phone_number': '+12025550123', 'text': 'example'})
+            timing.record_presentation('one', {'attempt_id': 'attempt-2', 'outcome': 'cancelled',
+                'elapsed_ms': 475})
+            first, second = [json.loads(line) for line in timing.path.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual((first['event'], first['attempt_id'], first['elapsed_ms'], first['source']),
+                             ('browser_wall', 'attempt-1', 1432, 'progress'))
+            self.assertNotIn('phone_number', first)
+            self.assertNotIn('text', first)
+            self.assertEqual(second['outcome'], 'cancelled')
+            self.assertNotIn('source', second)
+
+    def test_browser_outcome_rejects_unbounded_or_inconsistent_values(self):
+        with tempfile.TemporaryDirectory() as root:
+            timing = WallTiming(root)
+            valid = {'attempt_id': 'attempt-1', 'outcome': 'presented', 'elapsed_ms': 100, 'source': 'saved'}
+            for override in ({'elapsed_ms': True}, {'elapsed_ms': float('nan')}, {'elapsed_ms': 300_001},
+                             {'attempt_id': 'bad id'}, {'outcome': 'unexpected'}, {'source': None},
+                             {'outcome': 'cancelled'}):
+                with self.subTest(override=override), self.assertRaises(ValueError):
+                    timing.record_presentation('one', {**valid, **override})
+            self.assertFalse(timing.path.exists())
+
     def test_record_appends_json_lines(self):
         with tempfile.TemporaryDirectory() as root:
             timing = WallTiming(root)

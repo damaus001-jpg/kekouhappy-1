@@ -77,7 +77,7 @@ class ForegroundAXSession:
                 pass
 
     async def _invoke(self, action, options, cancelled, finished):
-        from native_foreground import probe_title, read_window, read_sent_tail
+        from native_foreground import probe_title, read_first_tail, read_window, read_sent_tail
         if action == 'auto_probe':
             operation = probe_title(self.audit, recover_first=options.get('recover_first', False))
         elif action == 'auto_read':
@@ -85,6 +85,8 @@ class ForegroundAXSession:
             operation = capture_conversation(self.audit, {**options, 'device': self.device})
         elif action == 'auto_sent_tail':
             operation = read_sent_tail(self.audit, options)
+        elif action == 'auto_first_tail':
+            operation = read_first_tail(self.audit, options)
         else:
             operation = read_window(self.audit, options, tail=action == 'auto_tail')
         task = asyncio.create_task(operation)

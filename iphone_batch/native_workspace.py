@@ -684,7 +684,7 @@ async def run(args):
                 return await observe(service, lockdown, args.device)
             if args.action == 'page':
                 return {'device': args.device, **await read_message_footer(service)}
-            if args.action in ('auto_probe', 'auto_tail', 'auto_read', 'auto_sent_tail'):
+            if args.action in ('auto_probe', 'auto_tail', 'auto_read', 'auto_sent_tail', 'auto_first_tail'):
                 from native_foreground import run_foreground
                 record_path = Path(args.record).resolve()
                 if record_path.parent != (ROOT/'workspace'/'foreground').resolve():
@@ -813,7 +813,7 @@ async def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--device', required=True)
-    parser.add_argument('--action', choices=['page', 'auto_probe', 'auto_tail', 'auto_read', 'auto_sent_tail', 'capture', 'latest', 'identify', 'history', 'send', 'campaign_send', 'unread', 'open', 'notifications', 'open_notification', 'banner', 'badge'], required=True)
+    parser.add_argument('--action', choices=['page', 'auto_probe', 'auto_tail', 'auto_read', 'auto_sent_tail', 'auto_first_tail', 'capture', 'latest', 'identify', 'history', 'send', 'campaign_send', 'unread', 'open', 'notifications', 'open_notification', 'banner', 'badge'], required=True)
     parser.add_argument('--base'); parser.add_argument('--record')
     parser.add_argument('--phone')
     parser.add_argument('--banner-worker', action='store_true', help=argparse.SUPPRESS)

@@ -899,10 +899,14 @@ def main():
                         return self.respond(200, foreground_reader.release(body))
                     device = next((d for d in devices if d['udid'] == body.get('device')), None)
                     action = body.get('action')
-                    if action not in ('prepare', 'probe', 'tick', 'sent_tail', 'progress') or device is None:
+                    if action not in ('prepare', 'probe', 'tick', 'sent_tail', 'progress', 'wall_presentation') or device is None:
                         raise ValueError('自动读取设备无效')
                     require_control(device)
-                    if action == 'progress':
+                    if action == 'wall_presentation':
+                        foreground_reader.identity(body)
+                        foreground_reader.timing.record_presentation(device['udid'], body)
+                        result = {'phase': 'presentation_recorded'}
+                    elif action == 'progress':
                         result = foreground_reader.progress(body, device['udid'])
                     elif action == 'prepare':
                         result = foreground_reader.prepare(body, device['udid'])

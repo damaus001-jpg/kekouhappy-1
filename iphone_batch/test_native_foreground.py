@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import unittest
 from pathlib import Path
 import tempfile
+from threading import Event
 from unittest.mock import patch, AsyncMock
 from pymobiledevice3.services.accessibilityaudit import Direction
 from native_foreground import probe_title, read_window, title_number, run_foreground
@@ -41,6 +42,42 @@ class Inspector:
 
 
 class NativeForegroundTests(unittest.IsolatedAsyncioTestCase):
+    async def test_persistent_session_runs_actual_first_tail_with_same_text_bubbles(self):
+        from foreground_ax_session import ForegroundAXSession
+        session = ForegroundAXSession.__new__(ForegroundAXSession)
+        session.audit = Inspector(['Back, Button', HEADER, 'Today 10:00',
+                                   NUMBER+', Same, 10:00', NUMBER+', Same, 10:00',
+                                   'add, Button','Message, iMessage','Record audio, Button'])
+        finished = Event()
+        result = await session._invoke('auto_first_tail', {'phone_number': NUMBER}, lambda: False, finished)
+        self.assertTrue(result['bottom_confirmed'])
+        self.assertEqual([row['text'] for row in result['messages']], ['Same', 'Same'])
+        self.assertEqual(len({row['element_id'] for row in result['messages']}), 2)
+        self.assertTrue(finished.is_set())
+
+    async def test_first_tail_rejects_a_switch_during_the_bounded_read(self):
+        from native_foreground import read_first_tail
+        other_number = '+12025550124'
+        with patch('native_foreground.confirmed_title', side_effect=[
+                {'found': True, 'phone_number': NUMBER, 'contact': NUMBER},
+                {'found': True, 'phone_number': other_number, 'contact': other_number}]), \
+                patch('native_foreground.read_window', return_value={'messages': [{'text': 'Other'}]}), \
+                patch('native_foreground.confirm_tail_bottom') as bottom:
+            result = await read_first_tail(Inspector([HEADER]), {'phone_number': NUMBER})
+        self.assertEqual(result, {'phone_number': other_number, 'changed': True})
+        bottom.assert_not_called()
+
+    async def test_first_tail_does_not_extend_from_a_different_same_text_bubble(self):
+        from native_foreground import confirm_tail_bottom
+        anchor = {'side': 'incoming', 'text': 'Same', 'time': '10:00', 'element_id': 'anchor'}
+        wrong = {**anchor, 'element_id': 'different'}
+        observed = {'messages': [anchor]}
+        with patch('ax_bottom.reach_bottom', return_value={'confirmed': True, 'messages': [wrong, anchor]}):
+            result = await confirm_tail_bottom(Inspector([HEADER]), {'phone_number': NUMBER},
+                                               observed, verify_anchor=True)
+        self.assertFalse(result['bottom_confirmed'])
+        self.assertEqual(result['messages'], [anchor])
+
     async def test_sent_tail_confirms_empty_composer_and_returns_to_latest(self):
         from native_foreground import read_sent_tail
         service = Inspector(['Back, Button', HEADER, 'Text Message • SMS', 'Today 10:00',

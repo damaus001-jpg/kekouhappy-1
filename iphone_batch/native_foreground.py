@@ -54,6 +54,8 @@ async def run_foreground(service, action, options):
             return await capture_conversation(service, options)
         if action == 'auto_sent_tail':
             return await read_sent_tail(service, options)
+        if action == 'auto_first_tail':
+            return await read_first_tail(service, options)
         return await read_window(service, options, tail=action == 'auto_tail')
     finally:
         watcher.cancel()
@@ -189,18 +191,29 @@ async def read_sent_tail(service, options):
     result = await read_window(service, {**options, 'contact': title['contact']}, tail=True)
     if result.get('input_active') or not result.get('messages'):
         return result
+    return await confirm_tail_bottom(service, options, result)
+
+
+async def confirm_tail_bottom(service, options, result, *, verify_anchor=False):
+    """Walk from the last observed bubble to the conversation bottom.
+
+    Confirms the window really ends at the bottom and extends it with any
+    freshly visible bubbles; on timeout or a changed conversation the window
+    stays unconfirmed.
+    """
     from ax_bottom import move_focus, reach_bottom
-    from ax_recheck import inspect_node
+    from ax_recheck import inspect_node, message_key
     from ax_traversal import focus_row
     deadline = asyncio.get_running_loop().time()+4
     async def move(direction):
         item = await move_focus(service, direction)
         other = title_number(item.caption or '')
         if other and other != options['phone_number']:
-            raise ValueError('发送核验期间会话发生变化')
+            raise ValueError('底部核验期间会话发生变化')
         return item
     async def inspect(item, *, deadline):
-        return await inspect_node(focus_row(item), title['contact'], occurrence=0,
+        return await inspect_node(focus_row(item), result.get('contact') or options.get('contact'),
+            occurrence=0,
             query_label=lambda: service.element_attribute(item.element.identifier, 'Label'),
             deadline=deadline)
     await service.set_app_monitoring_enabled(True)
@@ -209,8 +222,15 @@ async def read_sent_tail(service, options):
         async with asyncio.timeout(4):
             bottom = await reach_bottom(move=move, inspect=inspect, deadline=deadline,
                                         anchor=result['messages'][-1])
-        result['bottom_confirmed'] = bottom['confirmed']
-        if bottom['confirmed']:
+        confirmed = bottom['confirmed']
+        if confirmed and verify_anchor:
+            original = result['messages'][-1]
+            observed = (bottom['messages'] or [{}])[0]
+            anchor_id = original.get('element_id')
+            confirmed = bool(anchor_id and observed.get('element_id') == anchor_id
+                             and message_key(observed) == message_key(original))
+        result['bottom_confirmed'] = confirmed
+        if confirmed:
             result['messages'].extend(bottom['messages'][1:])
             result['context_fingerprint'] = hashlib.sha256(json.dumps(
                 [(m['side'],m['text'],m.get('time'),m.get('kind')) for m in result['messages']],
@@ -220,6 +240,31 @@ async def read_sent_tail(service, options):
     finally:
         await service.set_app_monitoring_enabled(False)
     return result
+
+
+async def read_first_tail(service, options):
+    """First short-tail pass for a known old conversation.
+
+    Re-confirms the open number, reads the bounded bottom window, then walks
+    to the real bottom. The caller only persists this window when it aligns
+    uniquely with the saved history; otherwise it falls back to a full read.
+    """
+    title = await confirmed_title(service)
+    if not title.get('found'):
+        return {'phone_number': options['phone_number'], 'identify_pending': True}
+    if title['phone_number'] != options['phone_number']:
+        return {'phone_number': title['phone_number'], 'changed': True}
+    result = await read_window(service, {**options, 'contact': title['contact']}, tail=True)
+    if result.get('input_active') or not result.get('messages'):
+        return result
+    # The bounded scan can stop at six bubbles before revisiting the header.
+    # Check it again before trusting the captured window for this recipient.
+    after = await confirmed_title(service)
+    if not after.get('found'):
+        return {'phone_number': options['phone_number'], 'identify_pending': True}
+    if after['phone_number'] != options['phone_number']:
+        return {'phone_number': after['phone_number'], 'changed': True}
+    return await confirm_tail_bottom(service, options, result, verify_anchor=True)
 
 
 async def read_window(service, options, *, tail=False):

@@ -95,7 +95,8 @@ class ForegroundReaderTests(unittest.TestCase):
         after = self.service.ledger.load('one', NUMBER)['messages']
         self.assertEqual([m['message_id'] for m in before], [m['message_id'] for m in after])
         self.assertEqual([m['date_label'] for m in after], ['Yesterday 09:00']*2)
-        self.assertNotEqual(first['conversations'][0]['id'], second['conversations'][0]['id'])
+        self.assertEqual(first['conversations'][0]['id'], second['conversations'][0]['id'])
+        self.assertEqual(first['conversations'][0]['messages'][0]['date_label'], 'Today 09:00')
         self.assertEqual(second['conversations'][0]['messages'][0]['date_label'], 'Yesterday 09:00')
         self.assertEqual(self.tick(dated('Yesterday 09:00'))['phase'], 'waiting')
 
@@ -168,6 +169,8 @@ class ForegroundReaderTests(unittest.TestCase):
     def test_ambiguous_repeated_messages_preserve_history_and_pending_window(self):
         self.service.ledger.commit('one', NUMBER, list(map(message, ['A', 'Okay', 'Okay'])), [], True)
         self.identify()
+        # 老会话首轮短尾读：窗口歧义时转完整读取，不改墙上数据。
+        self.assertEqual(self.tick(window(['Okay', 'Okay', 'Okay']))['phase'], 'waiting')
         self.assertEqual(self.tick(window(['Okay', 'Okay', 'Okay']))['phase'], 'unconfirmed')
         ledger = self.service.ledger.load('one', NUMBER)
         self.assertEqual([m['text'] for m in ledger['messages']], ['A', 'Okay', 'Okay'])
@@ -198,6 +201,7 @@ class ForegroundReaderTests(unittest.TestCase):
     def test_unresolved_window_gets_one_expanded_retry_then_waits(self):
         self.service.ledger.commit('one', NUMBER, list(map(message, ['A', 'Okay', 'Okay'])), [], True)
         self.identify()
+        self.assertEqual(self.tick(window(['Unrelated']))['phase'], 'waiting')  # 首轮短尾转完整读取
         self.assertEqual(self.tick(window(['Okay', 'Okay', 'Okay']))['phase'], 'unconfirmed')
         self.clock += 11
         self.assertEqual(self.tick(window(['Okay', 'Okay', 'Okay']))['phase'], 'unconfirmed')
@@ -217,12 +221,95 @@ class ForegroundReaderTests(unittest.TestCase):
     def test_fresh_conversation_quick_wall_schedules_full_read(self):
         self.identify()
         result = window(['A', 'B'])
-        result['quick'] = True
-        self.assertEqual(self.tick(result)['phase'], 'saved')
+        result.update(quick=True, bottom_confirmed=True, bounded_complete=False)
+        response = self.tick(result)
+        self.assertEqual(response['phase'], 'saved')
+        self.assertEqual([m['text'] for m in response['conversations'][0]['messages']], ['A', 'B'])
         state = self.reader.states['test-client']
         self.assertTrue(state.needs_read)
         self.assertEqual(state.retry_at, self.clock + 5)
         self.assertEqual(self.calls, ['auto_probe', 'auto_read'])
+
+    def test_enter_attempt_links_retry_read_save_and_browser_outcome(self):
+        attempt = 'browser-1'
+        self.results.append({'found': False})
+        self.assertEqual(self.reader.probe({**self.body, 'attempt_id': attempt}, 'one', 'base')['phase'],
+                         'not_found')
+        self.body = {**self.body, 'generation': 2, 'attempt_id': attempt}
+        self.assertEqual(self.identify()['phase'], 'identified')
+        self.assertEqual(self.tick(window([]))['phase'], 'waiting')
+        self.assertEqual(self.tick(window(['A', 'B']))['phase'], 'saved')
+        self.reader.timing.record_presentation('one', {'attempt_id': attempt, 'outcome': 'presented',
+                                                       'source': 'saved', 'elapsed_ms': 2000})
+        lines = self.reader.timing.path.read_text(encoding='utf-8').splitlines()
+        events = [json.loads(line) for line in lines]
+        self.assertEqual({event['attempt_id'] for event in events}, {attempt})
+        self.assertEqual([event['event'] for event in events],
+                         ['identify', 'identify', 'wall', 'wall', 'browser_wall'])
+        self.assertEqual([event['phase'] for event in events[:-1]],
+                         ['not_found', 'identified', 'waiting', 'saved'])
+        self.assertIn('save_total', events[3]['save'])
+
+    def test_invalid_optional_timing_id_does_not_interrupt_reading(self):
+        self.body['attempt_id'] = 'invalid:id'
+        self.assertEqual(self.identify()['phase'], 'identified')
+        self.assertEqual(self.tick(window(['A', 'B']))['phase'], 'saved')
+        events = self.reader.timing.path.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(len(events), 2)
+        self.assertTrue(all('attempt_id' not in json.loads(line) for line in events))
+
+    def test_first_old_conversation_short_tail_saves_aligned_window_then_schedules_full_read(self):
+        self.service.ledger.commit('one', NUMBER, [message('A'), message('B')], [], True)
+        self.body['attempt_id'] = 'old-chat-1'
+        self.identify()
+        result = window(['A', 'B', 'C']); result['bottom_confirmed'] = True
+        self.assertEqual(self.tick(result)['phase'], 'saved')
+        self.assertEqual(self.calls[-1], 'auto_first_tail')
+        self.assertEqual([m['text'] for m in self.service.ledger.load('one', NUMBER)['messages']],
+                         ['A', 'B', 'C'])
+        record = json.loads(self.reader.timing.path.read_text(encoding='utf-8').splitlines()[-1])
+        self.assertEqual((record['attempt_id'], record['action'], record['phase']),
+                         ('old-chat-1', 'auto_first_tail', 'saved'))
+        self.assertTrue(record['first_tail'])
+        state = self.reader.states['test-client']
+        self.assertTrue(state.needs_read)
+        self.assertEqual(state.retry_at, self.clock + 5)
+        self.clock += 5
+        self.assertEqual(self.tick(window(['A', 'B', 'C']))['phase'], 'saved')  # 完整读取后台补齐
+        self.assertEqual(self.calls[-1], 'auto_read')
+
+    def test_first_old_conversation_short_tail_misaligned_falls_back_to_full_read(self):
+        self.service.ledger.commit('one', NUMBER, [message('A'), message('B')], [], True)
+        self.identify()
+        self.assertEqual(self.tick(window(['X', 'Y']))['phase'], 'waiting')
+        self.assertEqual(self.calls[-1], 'auto_first_tail')
+        self.assertEqual([m['text'] for m in self.service.ledger.load('one', NUMBER)['messages']],
+                         ['A', 'B'])  # 墙上数据未变
+        state = self.reader.states['test-client']
+        self.assertTrue(state.needs_read)
+        self.assertEqual(state.retry_at, 0)
+        self.assertEqual(self.tick(window(['A', 'B', 'C']))['phase'], 'saved')
+        self.assertEqual(self.calls[-1], 'auto_read')
+        self.assertEqual([m['text'] for m in self.service.ledger.load('one', NUMBER)['messages']],
+                         ['A', 'B', 'C'])
+
+    def test_first_old_conversation_short_tail_keeps_two_real_same_text_bubbles(self):
+        self.service.ledger.commit('one', NUMBER, list(map(message, ['A', 'Okay', 'Okay'])), [], True)
+        self.identify()
+        result = window(['Okay', 'Okay', 'NEW']); result['bottom_confirmed'] = True
+        self.assertEqual(self.tick(result)['phase'], 'saved')
+        self.assertEqual([m['text'] for m in self.service.ledger.load('one', NUMBER)['messages']],
+                         ['A', 'Okay', 'Okay', 'NEW'])
+
+    def test_first_old_conversation_short_tail_rejects_changed_phone(self):
+        self.service.ledger.commit('one', NUMBER, [message('A'), message('B')], [], True)
+        self.identify()
+        result = self.tick({'changed': True, 'phone_number': '+12025550124'})
+        self.assertEqual(result['phase'], 'seeking')
+        self.assertTrue(result['clear_conversation'])
+        self.assertEqual([m['text'] for m in self.service.ledger.load('one', NUMBER)['messages']],
+                         ['A', 'B'])  # 不串会话
+        self.assertIsNone(self.reader.states['test-client'].number)
 
     def test_manual_operation_lock_prevents_native_access(self):
         self.identify()

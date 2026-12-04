@@ -35,6 +35,37 @@ class LedgerTests(unittest.TestCase):
             self.assertFalse(aligned)
             self.assertEqual([m['text'] for m in merged], old)
 
+    def test_review_long_unique_overlaps_append_one_new_bubble(self):
+        # 2026-12-03 上墙评审：历史 12 条互不相同的已确认消息，窗口为精确
+        # 相同的尾部 overlap 条 + 1 条新气泡。旧上限 8 会让 9/10/12 条重叠
+        # 判为不衔接；放开上限后每种重叠都应唯一衔接并追加新气泡。
+        old = [message('M%02d' % index) for index in range(12)]
+        for overlap in (8, 9, 10, 12):
+            with self.subTest(overlap=overlap):
+                new = [dict(m) for m in old[-overlap:]] + [message('NEW')]
+                merged, aligned = append_verified_window(old, new)
+                self.assertTrue(aligned)
+                self.assertEqual([m['text'] for m in merged],
+                                 [m['text'] for m in old] + ['NEW'])
+
+    def test_review_two_real_same_text_bubbles_are_kept_once_each(self):
+        # 墙上已有两条真实同文气泡，窗口读到这两条 + 1 条新气泡：应把
+        # 两条同文都保留，只追加新气泡（各保留一次）。
+        old = list(map(message, ['A', 'B', 'Okay', 'Okay']))
+        new = list(map(message, ['Okay', 'Okay', 'NEW']))
+        merged, aligned = append_verified_window(old, new)
+        self.assertTrue(aligned)
+        self.assertEqual([m['text'] for m in merged], ['A', 'B', 'Okay', 'Okay', 'NEW'])
+
+    def test_review_ambiguous_consecutive_same_text_is_rejected(self):
+        # 历史里同文出现三次时，两条同文窗口无法唯一定位，必须拒绝合并
+        # （挂起核对），不得猜测。
+        old = list(map(message, ['Okay', 'Okay', 'Okay']))
+        new = list(map(message, ['Okay', 'Okay', 'NEW']))
+        merged, aligned = append_verified_window(old, new)
+        self.assertFalse(aligned)
+        self.assertEqual([m['text'] for m in merged], ['Okay', 'Okay', 'Okay'])
+
     def test_ids_survive_restart_and_devices_are_isolated(self):
         with tempfile.TemporaryDirectory() as root:
             ledger = MessageLedger(root)

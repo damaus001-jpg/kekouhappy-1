@@ -71,16 +71,8 @@ def conversations(device, directory=None):
             continue
         if value.get('device') != device or not value.get('contact'):
             continue
-        if value.get('bounded_complete') is False and (value.get('incremental') or {}).get('overlap_confirmed') is False:
-            reading = value.get('reading_messages')
-            rounds = (value.get('traversal') or {}).get('rounds', [])
-            if not reading and rounds:
-                from reading_progress import visible_messages
-                first = rounds[0]
-                reading = visible_messages(first.get('node_checks', []), first.get('messages', []),
-                                           reverse=first.get('summary', {}).get('direction') == 'up')
-            if reading and len(reading) >= len(value.get('messages', [])):
-                value['messages'] = reading
+        # Keep the stored message rows authoritative. Traversal observations
+        # can contain unsolved gaps or repeat a bubble and are for live progress.
         enrich_saved(value)
         if value.get('date_anchored') is not True:
             value['messages'] = anchor_saved_messages(value.get('messages', []), value.get('created'))

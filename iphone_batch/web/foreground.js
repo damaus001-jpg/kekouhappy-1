@@ -1,7 +1,14 @@
 /* Foreground conversation reading. This is separate from notification scanning. */
+// 内容签名：同 ID 会话只有这些字段全部一致才视为无变化（含绝对日期、
+// 发送方式与已读时间变化，2026-12-03 协作评审）。
+function wallReadingSignature(rows){
+ return JSON.stringify((rows||[]).map(row=>[row.side,row.text,row.time,row.kind,row.date,row.date_label,
+  row.bubble_status?.delivery,row.bubble_status?.sending_method,row.bubble_status?.read_time]));
+}
+const wallNumberKey=number=>String(number||'').replace(/\D/g,'');
 class ForegroundSyncController {
- constructor({request,context,apply,status,baseline=()=>[],clock=()=>Date.now(),client=crypto.randomUUID()}){
-  Object.assign(this,{request,context,apply,status,baseline,clock,client});
+ constructor({request,context,apply,status,baseline=()=>[],clock=()=>Date.now(),client=crypto.randomUUID(),signature=()=>'',afterPaint=callback=>callback()}){
+   Object.assign(this,{request,context,apply,status,baseline,clock,client,signature,afterPaint});
   this.sendSerial=0;
   this.submissions=new Map();
   this.progressWatch=null;this.progressPending=null;
@@ -12,6 +19,7 @@ class ForegroundSyncController {
   this.probeAttempts=0;this.probeRetryTimer=null;
   this.expectedSend=null;this.sendCheck=null;this.sendTimer=null;
   this.manualUntil=0;this.held=false;this.keysHeld=false;this.historyPaused=false;this.inputPaused=false;
+  this.attempt=null;this.attemptSerial=0;
  }
  invalidate(){
   this.endProgress();
@@ -24,6 +32,7 @@ class ForegroundSyncController {
  }
  retarget(device){
   if(device===this.device)return;
+  this.finishAttempt('cancelled');
   this.releaseSession();this.device=device;this.number=null;this.seekArmed=false;this.historyPaused=false;this.inputPaused=false;this.held=false;this.keysHeld=false;
  }
  releaseSession(){
@@ -52,8 +61,8 @@ class ForegroundSyncController {
   this.sessionPrepared=false;this.prepareAt=Infinity;this.nextAt=Infinity;
   this.status(result.message,false);
  }
- beginProgress(){
-  const watch={device:this.device||this.context().device,generation:this.generation,since:Date.now(),revision:null};
+ beginProgress(number=null){
+   const watch={device:this.device||this.context().device,generation:this.generation,since:Date.now(),revision:null,number};
   this.progressWatch=watch;return watch;
  }
  endProgress(watch=null){
@@ -68,7 +77,8 @@ class ForegroundSyncController {
    const result=await this.request({action:'progress',client:this.client,generation:watch.generation,device:watch.device},abort.signal);
    const value=result.progress,current=this.context();
    if(this.progressWatch!==watch||abort.signal.aborted||!current.allowed||current.device!==watch.device||
-      !value||value.device!==watch.device||value.updated_at<watch.since||!value.messages?.length)return;
+       !value||value.device!==watch.device||value.updated_at<watch.since||!value.messages?.length||
+       (watch.number&&wallNumberKey(value.phone_number)!==wallNumberKey(watch.number)))return;
    const revision=value.read_id+':'+value.revision;
    if(revision===watch.revision)return;
    watch.revision=revision;
@@ -87,6 +97,50 @@ class ForegroundSyncController {
   },300);
   this.status('会话尚未稳定，正在重试识别号码',false);
   return true;
+ }
+ // 一次进入 = 从手指抬起（tap-complete）到阅读区首批合格气泡呈现。
+ // attempt_id 随 probe/tick 透传后端；最终用 wall_presentation 上报结果。
+ beginAttempt(tapReleasedAt){
+  if(this.attempt)this.finishAttempt('cancelled');
+   const id=this.client.replace(/[^a-zA-Z0-9_-]/g,'').slice(0,40)+'-'+(++this.attemptSerial);
+  const startedAt=(typeof tapReleasedAt==='number'&&tapReleasedAt>0&&tapReleasedAt<this.clock()+60_000)?tapReleasedAt:this.clock();
+   const attempt={id,device:this.device,startedAt,baseline:wallReadingSignature([]),reported:false,timer:0};
+  attempt.timer=setTimeout(()=>this.finishAttempt('timeout'),30_000);
+  this.attempt=attempt;
+ }
+ presentAfterPaint(source,number,messages){
+   const attempt=this.attempt,generation=this.generation,signature=this.signature();
+   if(!attempt||!this.number||wallNumberKey(number)!==wallNumberKey(this.number)||!messages?.length)return;
+   this.afterPaint(()=>{
+    const context=this.context();
+    if(this.attempt!==attempt||this.generation!==generation||!context.allowed||context.device!==attempt.device||
+       wallNumberKey(number)!==wallNumberKey(this.number)||this.signature()!==signature)return;
+    this.reportPresentation('presented',source,{number,messages});
+   });
+ }
+ reportPresentation(outcome,source=null,{number=null,messages=null}={}){
+  const attempt=this.attempt;
+  if(!attempt||attempt.reported)return;
+  if(outcome==='presented'){
+   if(!source)return;
+   if(!Array.isArray(messages)||!messages.length)return;
+    if(!this.number||wallNumberKey(number)!==wallNumberKey(this.number))return;
+   // 旧缓存及未衔接的旧记录不算成功：内容必须比进入前有变化。
+   if(this.signature()===attempt.baseline)return;
+  }
+  attempt.reported=true;clearTimeout(attempt.timer);attempt.timer=0;
+  const elapsed_ms=Math.max(0,Math.round(this.clock()-attempt.startedAt));
+  const body={action:'wall_presentation',client:this.client,generation:this.generation,device:attempt.device,
+   attempt_id:attempt.id,outcome,elapsed_ms};
+  if(outcome==='presented')body.source=source;
+  this.request(body).catch(()=>{});
+  // 一次进入只有一次结果：上报即结束，后续绘制/失败不再重复上报。
+  this.attempt=null;
+ }
+ finishAttempt(outcome){
+  this.reportPresentation(outcome);
+  const attempt=this.attempt;
+  if(attempt){clearTimeout(attempt.timer);attempt.timer=0;this.attempt=null;}
  }
  prepareSend(number,text,id=null){
   if(!number||typeof text!=='string'||!text.trim())return null;
@@ -181,6 +235,7 @@ class ForegroundSyncController {
    if(!context.allowed)return;
    if(!this.historyPaused&&(this.expectedSend||this.number)&&this.startSendCheck())return;
    if(this.lastProbeGeneration===this.generation)this.invalidate();
+   this.beginAttempt(details.tapReleasedAt);
    this.nextAt=0;
    this.probeAttempts=0;
    this.number=null;this.seekArmed=true;this.historyPaused=false;this.inputPaused=false;
@@ -192,7 +247,7 @@ class ForegroundSyncController {
   }
   if(this.sendCheck)this.invalidate();
   this.seekArmed=false;
-  if(kind==='select'){this.releaseSession();this.number=null;}
+  if(kind==='select'){this.finishAttempt('cancelled');this.releaseSession();this.number=null;}
   if(this.pending)this.invalidate();
   this.manualUntil=now+(kind==='pointer-start'||kind==='pointer-end'?400:1800);
   if(kind==='pointer-start'){this.held=true;this.inputPaused=false;}
@@ -232,17 +287,18 @@ class ForegroundSyncController {
   this.sessionDevice=device;
   if(action==='probe'){this.seekArmed=false;this.lastProbeGeneration=generation;this.probeAttempts++;}
   this.pending=abort;
-  const progressWatch=action==='tick'?this.beginProgress():null;
+   const progressWatch=action==='tick'?this.beginProgress(this.number):null;
   if(action==='probe')this.status('正在识别刚点击的会话号码',false);
   try{
    if(action==='probe'&&this.prepareTask)await this.prepareTask;
    if(generation!==this.generation||abort.signal.aborted)return;
    const result=await this.request({action,client:this.client,generation,device,
+    ...(this.attempt?.id?{attempt_id:this.attempt.id}:{}),
     ...(action==='probe'?{probe_attempt:this.probeAttempts}:{})},abort.signal);
    const current=this.context();
    if(generation!==this.generation||device!==current.device||!current.allowed||abort.signal.aborted)return;
    if(current.busy){if(action==='probe')this.retryProbe();return;}
-   if(result.phase==='trust_required'){this.showTrustRequired(result);return;}
+   if(result.phase==='trust_required'){this.finishAttempt('trust_required');this.showTrustRequired(result);return;}
    if(action==='tick'&&result.phase==='awaiting_tap'&&this.number){
     // Cancelling a read advances the client generation. Its new backend state
     // has no verified recipient, even while this view still displays a number.
@@ -250,7 +306,15 @@ class ForegroundSyncController {
     this.number=null;this.seekArmed=false;this.nextAt=Infinity;
     this.status('读取已中断，请点击当前短信会话重新识别',false);return;
    }
-   if(action==='probe'&&['not_found','busy','awaiting_tap','error'].includes(result.phase)&&this.retryProbe())return;
+   if(action==='probe'&&['not_found','busy','awaiting_tap','error'].includes(result.phase)){
+    if(this.retryProbe())return;
+    if(result.phase==='busy'){this.nextAt=this.clock()+1000;return;}
+    if(result.phase==='awaiting_tap'){this.nextAt=Infinity;return;}
+    this.nextAt=Infinity;this.seekArmed=false;
+    this.finishAttempt(result.phase);
+    this.status(result.phase==='not_found'?'本次未识别，等待下一次手机画面点击':result.message||'读取未完成',false);
+    return;
+   }
    // A successful identification starts the read immediately; the visible
    // bubbles of a fresh conversation must reach the wall within seconds.
    const followupDelay=action==='probe'&&result.phase==='identified'?0:Math.max(300,Number(result.next_seconds||2)*1000);
@@ -258,18 +322,23 @@ class ForegroundSyncController {
    if(result.phase==='error'){
     this.sessionPrepared=false;
     if(action==='probe')this.nextAt=Infinity;
+    this.finishAttempt('error');
    }
    if(result.clear_conversation){this.number=null;this.seekArmed=false;}
    if(result.phone_number)this.number=result.phone_number;
+   if(action==='probe'&&result.phase==='identified'&&this.attempt){
+    const cached=result.conversations?.find(record=>wallNumberKey(record.phone_number)===wallNumberKey(this.number));
+    this.attempt.baseline=wallReadingSignature(cached?.messages);
+   }
    if(result.conversations)this.apply(result);
-   if(result.phase==='input_paused')this.inputPaused=true;
+   if(result.phase==='input_paused'){this.inputPaused=true;this.finishAttempt('paused');}
    const labels={identified:'已识别号码，准备自动读取',not_found:'本次未识别，等待下一次手机画面点击',awaiting_tap:'点击手机会话以识别号码',saved:'已同步，等待新消息',waiting:result.message||'已同步，等待新消息',
     changed:'发现变化，准备补读',unconfirmed:'气泡衔接未确认，历史已保留',seeking:'等待打开短信会话',
     busy:action==='probe'?'本次未识别：人工任务繁忙，等待下一次手机画面点击':'人工任务优先，稍后继续',input_paused:'手机输入框已有草稿，已暂停',error:result.message||'读取未完成'};
    this.status(labels[result.phase]||'等待当前会话更新',this.inputPaused);
   }catch(error){
    if(!abort.signal.aborted&&generation===this.generation&&action==='probe'&&this.retryProbe())return;
-   if(!abort.signal.aborted&&generation===this.generation){this.nextAt=Infinity;this.seekArmed=false;this.status('本次识别未完成，请再次点击手机会话重试',false);}
+   if(!abort.signal.aborted&&generation===this.generation){this.nextAt=Infinity;this.seekArmed=false;this.finishAttempt('error');this.status('本次识别未完成，请再次点击手机会话重试',false);}
   }finally{if(this.pending===abort)this.pending=null;if(progressWatch)this.endProgress(progressWatch);}
  }
 }
@@ -290,6 +359,7 @@ else {
    savedConversations=savedConversations.filter(c=>!c.ui_reading);
    savedConversations.unshift(conversation);currentConversationId=conversation.id;
    renderConversation({preserveInput:sameNumber});
+   window.ForegroundSync?.presentAfterPaint?.('progress',value.phone_number,rows);
    return;
   }
   if(result.phase==='send_acknowledged'){
@@ -317,7 +387,11 @@ else {
     outgoingReceipts(workspaceDevice,result.phone_number).filter(r=>r.id!==result.confirmed_receipt_id));
   }
   const keptDraft=draftEl.value,keptBlocked=sendBlocked;
-  if(!result.confirmed_receipt_id&&currentConversationId===(records[0]?.id||null)&&currentConversation?.phone_number===window.ForegroundSync.number)return;
+  // 2026-12-03 上墙评审：墙文件 ID 固定，同一会话后端会从 1 条更新到 2 条
+  // （新增气泡、绝对日期、发送方式、已读时间）。仅当后端记录与当前渲染
+  // 内容完全一致时才跳过重绘，内容有变化必须渲染。
+  if(!result.confirmed_receipt_id&&currentConversationId===(records[0]?.id||null)&&currentConversation?.phone_number===window.ForegroundSync.number
+   &&wallReadingSignature(currentConversation?.messages)===wallReadingSignature(records[0]?.messages))return;
   const containers=[messagesEl,document.querySelector('.work-panel')].filter(Boolean);
   const sameNumber=currentConversation?.phone_number===window.ForegroundSync.number;
   const positions=containers.map(node=>({node,top:node.scrollTop||0,
@@ -327,6 +401,9 @@ else {
   if(sameContact&&(result.after_send||finishingRead)){draftEl.value=keptDraft;sendBlocked=keptBlocked;resizeDraft();syncWorkspaceControls();}
   if(!currentConversation)document.getElementById('peer-phone').textContent=window.ForegroundSync.number||'—';
   for(const {node,top,bottom} of positions)node.scrollTop=!sameNumber||bottom?node.scrollHeight:top;
+  if(result.phase==='saved'){
+   window.ForegroundSync?.presentAfterPaint?.('saved',result.phone_number||records[0]?.phone_number,records[0]?.messages);
+  }
  }
  window.ForegroundSync=new ForegroundSyncController({
   request:async(body,signal)=>{
@@ -342,6 +419,8 @@ else {
     inputBusy:busy||workspaceBusy||!!phonePastePending||refreshingDevices};
   },apply:applyForeground,
   baseline:number=>outgoingBaseline(workspaceDevice,number),
+  signature:()=>wallReadingSignature(currentConversation?.messages),
+  afterPaint:callback=>requestAnimationFrame(()=>requestAnimationFrame(callback)),
   status:(text,paused)=>{const label='自动读取：'+text;if(status.textContent!==label)status.textContent=label;resume.hidden=!paused;}
  });
  resume.addEventListener('click',()=>window.ForegroundSync.resume());
@@ -349,7 +428,7 @@ else {
   if(event.data?.type!=='phone-activity')return;
   const card=cards.get(active);
   if(!card?.frame||event.source!==card.frame.contentWindow||event.origin!==card.origin)return;
-  if(['pointer-start','pointer-end','tap-complete','send-start','send-complete','scroll','key','key-state','paste','paste-ready'].includes(event.data.kind))window.ForegroundSync.activity(event.data.kind,{keysHeld:event.data.keysHeld===true,editing:event.data.editing===true,text:event.data.text,id:event.data.id});
+  if(['pointer-start','pointer-end','tap-complete','send-start','send-complete','scroll','key','key-state','paste','paste-ready'].includes(event.data.kind))window.ForegroundSync.activity(event.data.kind,{keysHeld:event.data.keysHeld===true,editing:event.data.editing===true,text:event.data.text,id:event.data.id,tapReleasedAt:event.data.tapReleasedAt});
  });
  document.addEventListener('visibilitychange',()=>{if(document.hidden)window.ForegroundSync.stop();});
  const timer=setInterval(()=>{void window.ForegroundSync.tick();void window.ForegroundSync.pollProgress();},500);

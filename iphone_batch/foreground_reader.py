@@ -11,7 +11,7 @@ from pathlib import Path
 from message_archive import conversations
 from message_ledger import append_verified_window, key, window_overlaps
 from pairing_patch import PhoneTrustRequired
-from wall_timing import WallTiming
+from wall_timing import WallTiming, wall_attempt_id
 
 
 class ReadingCancelled(Exception):
@@ -77,6 +77,7 @@ class ReadingState:
     expand: bool = False
     attempts: int = 0
     fill_retries: int = 0
+    first_tail_done: bool = False
     unconfirmed_fingerprint: str | None = None
     unconfirmed_window: list = field(default_factory=list)
 
@@ -222,13 +223,6 @@ class ForegroundReader:
         if preferred is None:
             ledger = self.service.ledger.load(device, number) or {}
             preferred = ledger.get('conversation_id')
-            selected = next((r for r in records if r['id'] == preferred), None)
-            if ledger.get('pending_windows'):
-                candidates = [r for r in records if (r.get('incremental') or {}).get('overlap_confirmed') is False]
-                if candidates:
-                    visible = max(candidates, key=lambda r: len(r['messages']))
-                    if len(visible['messages']) > len((selected or {}).get('messages', [])):
-                        return [visible]
         if preferred:
             return [record for record in records if record['id'] == preferred][:1]
         return records[:1]
@@ -248,6 +242,8 @@ class ForegroundReader:
 
     def probe(self, body, device, base):
         """Run one of up to three client-scheduled probes for a completed tap."""
+        attempt_id = wall_attempt_id(body.get('attempt_id'))
+        trace = {'attempt_id': attempt_id} if attempt_id else {}
         attempt = body.get('probe_attempt', 1)
         if type(attempt) is not int or not 1 <= attempt <= 3:
             raise ValueError('号码识别次数无效')
@@ -283,18 +279,23 @@ class ForegroundReader:
             if cancelled():
                 raise ReadingCancelled()
             if not result.get('found'):
+                if attempt_id:
+                    self.timing.record(event='identify', device=device, phase='not_found',
+                                       seconds=round(identify_elapsed, 3), **trace)
                 return {'phase': 'not_found', 'elements_checked': result.get('elements_checked', 0)}
             state.number = result['phone_number']
             state.contact = result.get('contact') or state.number
             state.needs_read = True
             state.expand, state.attempts, state.unconfirmed_fingerprint = False, 0, None
+            state.first_tail_done = False
+            state.fill_retries = 0
             prior = self.service.ledger.load(device, state.number) or {}
             if prior.get('overlap_confirmed') is False and prior.get('pending_windows') and prior.get('last_window'):
                 state.unconfirmed_window = [dict(m) for m in prior['last_window']]
                 state.attempts = 2
                 state.needs_read = False
             self.timing.record(event='identify', device=device, number=state.number,
-                               seconds=round(identify_elapsed, 3))
+                               phase='identified', seconds=round(identify_elapsed, 3), **trace)
             return {'phase': 'identified', 'phone_number': state.number,
                     'conversations': self._records(device, state.number), 'next_seconds': .3,
                     'timings': {'identify_seconds': round(identify_elapsed, 3)}}
@@ -388,6 +389,8 @@ class ForegroundReader:
             self.service.phone_lock.release()
 
     def tick(self, body, device, base):
+        attempt_id = wall_attempt_id(body.get('attempt_id'))
+        trace = {'attempt_id': attempt_id} if attempt_id else {}
         try:
             state = self._state(body, device)
         except ReadingCancelled:
@@ -409,13 +412,24 @@ class ForegroundReader:
             prior = self._prior(device, state.number)
             history = (prior or {}).get('messages', [])
             reading = state.needs_read and self.clock() >= state.retry_at
-            action = 'auto_read' if reading else 'auto_tail'
+            pending_windows = bool((prior or {}).get('pending_windows'))
+            # 老会话首轮短尾读：重新核准号码 + 底部窗口 + 底部核验，只有与
+            # 历史唯一衔接才保存首批；歧义/短窗不够则转完整读取（2026-12-03
+            # 协作分工）。职责与 quick（新会话）和普通 tail 轮询分离。
+            # “首轮”只指 probe 之后第一次读取：任何一轮 reading=True 都
+            # 消耗该标记，后续补读/重试一律走完整读取或 tail。
+            first_tail = (reading and not state.first_tail_done and history and not pending_windows
+                          and (prior or {}).get('overlap_confirmed') is True
+                          and not state.expand and state.attempts == 0 and state.fill_retries == 0)
+            if reading:
+                state.first_tail_done = True
+            action = 'auto_first_tail' if first_tail else ('auto_read' if reading else 'auto_tail')
             options = {'phone_number': state.number, 'contact': state.contact or state.number,
-                       'history': history[-80:], 'allow_overlap_stop': not state.expand and not bool((prior or {}).get('pending_windows'))}
+                       'history': history[-80:], 'allow_overlap_stop': not state.expand and not pending_windows}
             # A brand-new conversation has nothing to reconcile: wall the two
             # visible bubbles with the quick bottom pass first, then schedule
             # the complete capture for the next tick.
-            if reading and not history and not bool((prior or {}).get('pending_windows')):
+            if reading and not history and not pending_windows:
                 options['quick'] = True
             if not reading and state.attempts >= 2 and state.unconfirmed_window:
                 options['tail_limit'] = 1
@@ -433,9 +447,60 @@ class ForegroundReader:
             if result.get('changed') or result.get('phone_number') != state.number:
                 state.number, state.fingerprint, state.needs_read = None, None, True
                 state.retry_at = 0
+                state.first_tail_done = False
                 return {'phase': 'seeking', 'clear_conversation': True, 'next_seconds': .5}
+            if first_tail:
+                state.first_tail_done = True
+                messages = result.get('messages') or []
+                merged, aligned = append_verified_window(history, messages) if messages else ([], False)
+                eligible = (aligned and result.get('bottom_confirmed') and result.get('context_fingerprint')
+                            and not result.get('unclassified') and result.get('bounded_complete'))
+                if not eligible:
+                    # 歧义或短窗不够：不改墙上数据，立即转完整读取。
+                    state.needs_read = True
+                    state.retry_at = 0
+                    self.timing.record(event='wall', device=device, action=action, phase='fallback',
+                                       first_tail=True, read_seconds=round(read_elapsed, 3), **trace)
+                    return {'phase': 'waiting', 'phone_number': state.number,
+                            'message': '短尾窗口未唯一衔接，转为完整读取', 'next_seconds': .5}
+                with self.lock:
+                    if cancelled():
+                        raise ReadingCancelled()
+                    saved = self.service._save_visible_capture(device, state.number,
+                        {'contact': state.number, 'phone_number': state.number}, dict(result), prior)
+                    persisted = self.service.ledger.load(device, state.number) or {}
+                    confirmed = persisted.get('overlap_confirmed') is True
+                    state.attempts = 0
+                    state.unconfirmed_window = []
+                    state.fill_retries = 0
+                    state.expand = False
+                    added = len((persisted or {}).get('messages', [])) - len(history)
+                    if added > 0:
+                        # 首批已上墙，完整历史后台补齐（与 quick 同节奏）。
+                        state.needs_read = True
+                        state.retry_at = self.clock() + 5
+                        state.fingerprint = None
+                    else:
+                        state.needs_read = False
+                        state.fingerprint = result.get('fingerprint')
+                        state.retry_at = self.clock() + 2
+                    state.verified_at = self.clock()
+                if cancelled():
+                    raise ReadingCancelled()
+                save_timings = (saved.get('timings') or {}) if isinstance(saved, dict) else {}
+                self.timing.record(event='wall', device=device, number=state.number, action=action,
+                                   phase='saved' if confirmed else 'unconfirmed', first_tail=True,
+                                   read_seconds=round(read_elapsed, 3), save=save_timings, **trace)
+                response = {'phase': 'saved' if confirmed else 'unconfirmed', 'phone_number': state.number,
+                            'scope': saved['scope'], 'next_seconds': 2,
+                            'conversations': self._records(device, state.number),
+                            'timings': {'read_seconds': round(read_elapsed, 3), 'save': save_timings}}
+                return response
             messages = result.get('messages') or []
             if not messages:
+                if attempt_id:
+                    self.timing.record(event='wall', device=device, action=action, phase='waiting',
+                                       read_seconds=round(read_elapsed, 3), **trace)
                 return {'phase': 'waiting', 'phone_number': state.number,
                         'message': '当前未读到气泡，等待会话更新', 'next_seconds': 2}
             if not reading:
@@ -484,7 +549,9 @@ class ForegroundReader:
                 if cancelled():
                     raise ReadingCancelled()
                 current = dict(result)
-                reason = None if result.get('bounded_complete') else '本轮达到读取上限，衔接尚未确认'
+                quick_bottom = (result.get('quick') and result.get('bottom_confirmed') and not history
+                                and not (prior or {}).get('pending_windows'))
+                reason = None if result.get('bounded_complete') or quick_bottom else '本轮达到读取上限，衔接尚未确认'
                 saved = self.service._save_visible_capture(device, state.number,
                     {'contact': state.number, 'phone_number': state.number}, current, prior, reason)
                 # Storage and archive must both succeed before waiting for changes.
@@ -530,7 +597,7 @@ class ForegroundReader:
             self.timing.record(event='wall', device=device, number=state.number, action=action,
                                phase='saved' if confirmed else 'unconfirmed',
                                quick=bool(result.get('quick')),
-                               read_seconds=round(read_elapsed, 3), save=save_timings)
+                               read_seconds=round(read_elapsed, 3), save=save_timings, **trace)
             response = {'phase': 'saved' if confirmed else 'unconfirmed', 'phone_number': state.number,
                         'scope': saved['scope'], 'next_seconds': 2,
                         'timings': {'read_seconds': round(read_elapsed, 3), 'save': save_timings}}

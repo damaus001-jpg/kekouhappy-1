@@ -42,16 +42,24 @@ class UnconfirmedReadingTests(unittest.TestCase):
         self.responses.append(value)
         return self.reader.tick(self.body, 'one', 'base')
 
+    def first_tail_fallback(self):
+        # 老会话首轮短尾读：窗口与历史不衔接时转完整读取，不改墙上数据。
+        self.assertEqual(self.tick(observation(['Unrelated'], stamp='first-tail'))['phase'], 'waiting')
+
     def test_unconfirmed_long_read_stays_wall_aligned_without_overwriting_confirmed_history(self):
         # 用户于 2026-12-02 指定：阅读区与墙上气泡同源。未确认的长读取
         # 不再顶进阅读区，避免“阅读区 7 条、墙上 4 条”分裂。
-        result = self.tick(observation(self.full, complete=False))
+        self.first_tail_fallback()
+        observed = observation(self.full, complete=False)
+        observed['reading_messages'] = observed['messages']
+        result = self.tick(observed)
         self.assertEqual(result['phase'], 'unconfirmed')
-        self.assertEqual(len(result['conversations'][0]['messages']), len(self.old))
+        self.assertEqual([m['text'] for m in result['conversations'][0]['messages']], self.old)
         self.assertEqual(len(self.service.ledger.load('one', NUMBER)['messages']), 3)
         self.assertEqual(len(self.reader._records('one', NUMBER)[0]['messages']), len(self.old))
 
     def test_two_attempts_stop_unchanged_full_reads_even_when_tail_size_and_handles_change(self):
+        self.first_tail_fallback()
         self.tick(observation(self.full, complete=False))
         result = self.tick(observation(self.old, stamp='short-backoff-tail'), advance=1)
         self.assertEqual(result['phase'], 'unconfirmed')
@@ -68,6 +76,7 @@ class UnconfirmedReadingTests(unittest.TestCase):
         self.assertEqual(self.calls.count('auto_read'), 3)
 
     def test_reentering_unconfirmed_conversation_reuses_saved_long_window(self):
+        self.first_tail_fallback()
         self.tick(observation(self.full, complete=False))
         self.body = {'client': 'new-client', 'generation': 1}
         self.responses.append({'found': True, 'phone_number': NUMBER})
@@ -78,6 +87,7 @@ class UnconfirmedReadingTests(unittest.TestCase):
         self.assertEqual(self.calls.count('auto_read'), 1)
 
     def test_latest_only_watch_does_not_restart_full_read_without_new_body(self):
+        self.first_tail_fallback()
         self.tick(observation(self.full, complete=False))
         self.tick(observation(self.full, complete=False), advance=10)
         self.assertEqual(self.tick(observation(self.old[-1:]), advance=10)['phase'], 'unconfirmed')

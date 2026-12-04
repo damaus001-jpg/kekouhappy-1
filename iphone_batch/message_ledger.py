@@ -83,7 +83,11 @@ def append_verified_window(history, window, *, skip_known_attachments=True):
     if not old or not new:
         return unmatched()
     minimum = 1 if len(old) == 1 else 2
-    for size in range(min(len(old), len(new), 8), minimum-1, -1):
+    # 2026-12-03 上墙评审指出：旧上限 8 会让 9/10/12 条等更长且唯一的
+    # 重叠判为不衔接（从 8 开始试时锚点在更长重叠里不唯一）。放开到
+    # 完整长度：先试最长的重叠，锚点唯一性、顺序核对与重复歧义保护
+    # 均保留，不引入猜测。
+    for size in range(min(len(old), len(new)), minimum-1, -1):
         anchor = old[-size:]
         positions = [i for i in range(len(new)-size+1) if new[i:i+size] == anchor]
         if not positions:

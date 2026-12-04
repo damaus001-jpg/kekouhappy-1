@@ -435,10 +435,11 @@ function onUp(e) {
     releaseActive();
     const tapRevision=foregroundTapRevision, tapEpoch=inputEpoch;
     if(completedTap&&gesture!==null){
+        const tapReleasedAt=performance.timeOrigin+e.timeStamp;
         pointerInput.idle(gesture).then(async ok=>{
             if(!ok)return;
             await new Promise(resolve=>setTimeout(resolve,300));
-            if(controlAvailable()&&batchSelected&&!document.hidden&&tapRevision===foregroundTapRevision&&tapEpoch===inputEpoch)notifyForegroundActivity('tap-complete');
+            if(controlAvailable()&&batchSelected&&!document.hidden&&tapRevision===foregroundTapRevision&&tapEpoch===inputEpoch)notifyForegroundActivity('tap-complete',{tapReleasedAt});
         }).catch(()=>{});
     }
 }
