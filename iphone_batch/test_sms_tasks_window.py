@@ -25,6 +25,30 @@ def schedule_body(start_date=None, **overrides):
 
 
 class DailyWindowStartDateTests(unittest.TestCase):
+    def test_validate_schedule_accepts_legacy_camel_case_keys(self):
+        # 用户 2026-12-04 实机发现“每日窗口参数无效”：旧前端提交驼峰键
+        # （windowStart 等），后端需兼容并规范化为下划线键。
+        validated = _validate_schedule({"schedule": {
+            "windowStart": "06:00", "windowEnd": "13:00", "intervalMean": 420,
+            "sigma": 0.45, "perHour": 10, "startDate": local_day(1)}})
+        self.assertEqual(validated["window_start"], "06:00")
+        self.assertEqual(validated["window_end"], "13:00")
+        self.assertEqual(validated["interval_mean"], 420)
+        self.assertEqual(validated["per_hour"], 10)
+        self.assertEqual(validated["start_date"], local_day(1))
+
+    def test_create_accepts_legacy_camel_case_schedule(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = SmsTaskRunner(root, lambda: {"phone-a": {}}, lambda *args: None, threading.Event())
+            created = runner.create({
+                "name": "Camel window", "numbers": ["+15550000001"], "texts": ["hi"],
+                "devices": {"phone-a": {"min": 1, "max": 2}}, "concurrency": 1,
+                "startMode": "daily_window",
+                "schedule": {"windowStart": "06:00", "windowEnd": "13:00", "intervalMean": 420,
+                             "sigma": 0.45, "perHour": 10, "startDate": local_day()}})
+            self.assertEqual(created["schedule"]["window_start"], "06:00")
+            self.assertEqual(created["schedule"]["start_date"], local_day())
+
     def test_validate_schedule_accepts_start_date_and_defaults_to_today(self):
         validated = _validate_schedule({"schedule": schedule_body(start_date=local_day(1))})
         self.assertEqual(validated["start_date"], local_day(1))

@@ -90,6 +90,7 @@ var
   BackendStatus: TNewStaticText;
   BackendStopButton, BackendRetryButton: TNewButton;
   BackendInitialRunning: Boolean;
+  BackendCheckFailed: Boolean;
   BackendRoot: String;
 
 { 后台检测与关闭：按已安装目录的 runtime\python.exe 精确匹配进程，
@@ -124,7 +125,7 @@ begin
     Result := -1;
 end;
 
-function BackendProcessFilter(): String;
+function BackendBaseScript(): String;
 begin
   Result := '';
   if BackendRoot = '' then Exit;
@@ -134,16 +135,31 @@ begin
             '$_.ExecutablePath -ieq $target -or ($_.CommandLine -and $_.CommandLine -like (''*'' + $target + ''*'')) }; ';
 end;
 
+function BackendStateScript(): String;
+begin
+  { 进程检测 + 文件独占检测双保险：安装失败的直接原因就是 python.exe
+    仍被占用，仅看进程列表可能漏掉。 }
+  Result := BackendBaseScript() +
+            '$locked = $false; ' +
+            'if (Test-Path -LiteralPath $target) { try { ' +
+            '$fs = [System.IO.File]::Open($target, ''Open'', ''ReadWrite'', ''None''); $fs.Close() ' +
+            '} catch { $locked = $true } }; ' +
+            'if ($procs -or $locked) { exit 1 } else { exit 0 }';
+end;
+
 function IsBackendRunning(): Boolean;
 var
   Code: Integer;
 begin
+  BackendCheckFailed := False;
   Result := False;
   if (BackendRoot = '') or not FileExists(BackendRoot + '\runtime\python.exe') then
     Exit;
-  Code := RunPowerShell(BackendProcessFilter() +
-    'if ($procs) { exit 1 } else { exit 0 }');
-  Result := Code = 1;
+  Code := RunPowerShell(BackendStateScript());
+  if Code = 1 then
+    Result := True
+  else if Code <> 0 then
+    BackendCheckFailed := True;
 end;
 
 function StopBackend(): Boolean;
@@ -152,13 +168,17 @@ var
   Attempt: Integer;
 begin
   Result := False;
-  if not IsBackendRunning() then begin Result := True; Exit; end;
-  Code := RunPowerShell(BackendProcessFilter() +
+  if BackendRoot = '' then begin Result := True; Exit; end;
+  if not IsBackendRunning() and not BackendCheckFailed then begin Result := True; Exit; end;
+  { 共享隧道 tunneld 以管理员权限运行，普通安装器无法直接结束它；请求它
+    自己退出（与皮卡丘“彻底关闭后台”同一机制），再清理其余进程树。 }
+  Code := RunPowerShell(BackendBaseScript() +
+    'try { Invoke-WebRequest -Uri ''http://127.0.0.1:49151/shutdown'' -UseBasicParsing -TimeoutSec 2 | Out-Null } catch {}; ' +
     'foreach ($p in $procs) { taskkill /PID $p.ProcessId /T /F | Out-Null }; exit 0');
   if Code <> 0 then Exit;
   for Attempt := 1 to 12 do begin
-    if not IsBackendRunning() then begin Result := True; Exit; end;
-    Sleep(250);
+    if not IsBackendRunning() and not BackendCheckFailed then begin Result := True; Exit; end;
+    Sleep(750);
   end;
 end;
 
@@ -167,6 +187,9 @@ begin
   if BackendStatus = nil then Exit;
   if IsBackendRunning() then begin
     BackendStatus.Caption := CustomMessage('BackendRunningLabel');
+    BackendStopButton.Enabled := True;
+  end else if BackendCheckFailed then begin
+    BackendStatus.Caption := CustomMessage('BackendUnknownLabel');
     BackendStopButton.Enabled := True;
   end else begin
     BackendStatus.Caption := CustomMessage('BackendClosedLabel');
@@ -263,7 +286,7 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
-  if (BackendPage <> nil) and (CurPageID = BackendPage.ID) then
+  if (BackendPage <> nil) and (CurPageID = BackendPage.ID) then begin
     if IsBackendRunning() then begin
       if StopBackend() then
         BackendStatus.Caption := CustomMessage('BackendClosedLabel')
@@ -271,7 +294,11 @@ begin
         BackendStatus.Caption := CustomMessage('BackendStopFailedLabel');
         Result := False;
       end;
+    end else if BackendCheckFailed then begin
+      BackendStatus.Caption := CustomMessage('BackendUnknownLabel');
+      Result := False;
     end;
+  end;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -292,6 +319,8 @@ begin
     一次，失败才用中文错误页。 }
   BackendRoot := ExpandConstant('{app}');
   if IsBackendRunning() and not StopBackend() then
+    Result := CustomMessage('BackendPrepareFailed');
+  if BackendCheckFailed then
     Result := CustomMessage('BackendPrepareFailed');
 end;
 #endif

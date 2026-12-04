@@ -57,6 +57,12 @@ def _scheduled_epoch(value):
     return epoch
 
 
+SCHEDULE_ALIASES = {
+    "windowStart": "window_start", "windowEnd": "window_end",
+    "intervalMean": "interval_mean", "perHour": "per_hour", "startDate": "start_date",
+}
+
+
 def _validate_schedule(body):
     """Validate the daily-window block: window, lognormal pace, per-hour guard.
 
@@ -64,8 +70,13 @@ def _validate_schedule(body):
     pace comes from ``interval_mean`` drawn from a lognormal distribution.
     """
     schedule = body.get("schedule")
-    if not isinstance(schedule, dict) or set(schedule) - {"window_start", "window_end",
-                                                          "interval_mean", "sigma", "per_hour", "start_date"}:
+    if not isinstance(schedule, dict):
+        raise ValueError("每日窗口参数无效")
+    # 兼容旧前端提交的驼峰键（windowStart 等）：v0.1.38 起前端与后端字段名
+    # 不一致，导致每日窗口任务一直报“参数无效”（用户 2026-12-04 实机发现）。
+    schedule = {SCHEDULE_ALIASES.get(name, name): value for name, value in schedule.items()}
+    if set(schedule) - {"window_start", "window_end",
+                        "interval_mean", "sigma", "per_hour", "start_date"}:
         raise ValueError("每日窗口参数无效")
     window_start = schedule.get("window_start")
     window_end = schedule.get("window_end")

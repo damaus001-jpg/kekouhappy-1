@@ -1567,7 +1567,8 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
    if(!Number.isInteger(intervalMean)||intervalMean<1||intervalMean>120){status('平均间隔须为 1–120 分钟。',true);return;}
    if(![0.35,0.45,0.60].includes(sigma)){status('间隔波动 σ 档位无效。',true);return;}
    if(!Number.isInteger(perHour)||perHour<1||perHour>60){status('每小时上限须为 1–60 条。',true);return;}
-   schedule={windowStart,windowEnd,intervalMean:intervalMean*60,sigma,perHour,startDate};
+   // 后端字段为下划线键；旧版前端误用驼峰键导致“每日窗口参数无效”。
+   schedule={window_start:windowStart,window_end:windowEnd,interval_mean:intervalMean*60,sigma,per_hour:perHour,start_date:startDate};
   }
   const taskDevices=Object.fromEntries(selected.map(([id,value])=>[id,{min:value.min,max:value.max}]));
   const payload={name:get('name').value.trim(),numbers:imported.numbers,texts:library,devices:taskDevices,concurrency,startMode,
