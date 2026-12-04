@@ -95,9 +95,35 @@ ConfirmDeleteSharedFileTitle=共享文件
 ConfirmDeleteSharedFile2=以下共享文件已不再被使用，是否删除？%n%n%1
 SharedFileNameLabel=文件名：
 SharedFileLocationLabel=位置：
+; Inno 内建错误消息的完整中文覆盖（旧版缺这些键时回退英文，安装升级被占用
+; 文件时会出现英文 Select action 弹窗）。
+AbortRetryIgnoreSelectAction=请选择操作
+AbortRetryIgnoreRetry=重试(&T)
+AbortRetryIgnoreIgnore=忽略错误并继续(&I)
+AbortRetryIgnoreCancel=取消安装
+RetryCancelSelectAction=请选择操作
+RetryCancelRetry=重试(&T)
+RetryCancelCancel=取消
+FileAbortRetryIgnoreSkipNotRecommended=跳过此文件（不推荐）
+FileAbortRetryIgnoreIgnoreNotRecommended=忽略错误并继续（不推荐）
+ErrorChangingAttr=更改现有文件属性时出错：
+ErrorCreatingTemp=在目标文件夹中创建文件时出错：
+ErrorReadingSource=读取源文件时出错：
+ErrorCopying=复制文件时出错：
+ErrorExtracting=解压文件时出错：
+ErrorReplacingExistingFile=替换现有文件时出错：
+ErrorRenamingTemp=重命名目标文件夹中的文件时出错：
 
 [CustomMessages]
 AppTitle=皮卡丘手机工作台
 UIFont=Microsoft YaHei
 PreviewOnly=当前为界面预览，不会安装文件。请使用 releases 文件夹中的正式安装包。
 ProgressFormat=正在安装 · %d%%
+BackendPageCaption=安装前检查
+BackendPageDescription=确认 8070 后台已关闭，安装程序才能安全替换程序文件。
+BackendRunningLabel=检测到 8070 后台正在运行。%n点击下方“关闭当前后台并继续安装”即可自动关闭后继续；也可以先通过皮卡丘“打新增”右键菜单选择“彻底关闭后台”，再点“下一步”。
+BackendClosedLabel=8070 后台已关闭，可以继续安装。
+BackendStopButton=关闭当前后台并继续安装
+BackendRetryButton=重新检测
+BackendStopFailedLabel=未能自动关闭后台。请通过皮卡丘“打新增”右键菜单选择“彻底关闭后台”，然后点“重新检测”。
+BackendPrepareFailed=安装前再次检测到 8070 后台正在运行，且未能自动关闭。请彻底关闭后台后重新运行安装器。

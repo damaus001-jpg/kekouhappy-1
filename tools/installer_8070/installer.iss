@@ -86,6 +86,109 @@ var
   ProgressText: TNewStaticText;
   ProgressTrack, ProgressFill: TPanel;
   NextFace, BackFace, CancelFace, BrowseFace: TPanel;
+  BackendPage: TWizardPage;
+  BackendStatus: TNewStaticText;
+  BackendStopButton, BackendRetryButton: TNewButton;
+  BackendInitialRunning: Boolean;
+  BackendRoot: String;
+
+{ 后台检测与关闭：按已安装目录的 runtime\python.exe 精确匹配进程，
+  不依赖窗口，也不触碰其它 Python 程序。 }
+
+function ReadInstalledRoot(): String;
+begin
+  Result := '';
+  RegQueryStringValue(HKCU64, 'Software\PhoneWorkbench8070', 'InstallDir', Result);
+  if (Result <> '') and not DirExists(Result) then
+    Result := '';
+end;
+
+function PSQuote(Value: String): String;
+begin
+  StringChangeEx(Value, '''', '''''', True);
+  Result := '''' + Value + '''';
+end;
+
+function RunPowerShell(Script: String): Integer;
+var
+  ScriptPath: String;
+  ResultCode: Integer;
+begin
+  ScriptPath := ExpandConstant('{tmp}\8070-backend-check.ps1');
+  SaveStringToFile(ScriptPath, Script, False);
+  if Exec('powershell.exe',
+          '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ScriptPath + '"',
+          '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := ResultCode
+  else
+    Result := -1;
+end;
+
+function BackendProcessFilter(): String;
+begin
+  Result := '';
+  if BackendRoot = '' then Exit;
+  Result := '$root = ' + PSQuote(BackendRoot) + '; ' +
+            '$target = Join-Path $root ''runtime\python.exe''; ' +
+            '$procs = Get-CimInstance Win32_Process | Where-Object { ' +
+            '$_.ExecutablePath -ieq $target -or ($_.CommandLine -and $_.CommandLine -like (''*'' + $target + ''*'')) }; ';
+end;
+
+function IsBackendRunning(): Boolean;
+var
+  Code: Integer;
+begin
+  Result := False;
+  if (BackendRoot = '') or not FileExists(BackendRoot + '\runtime\python.exe') then
+    Exit;
+  Code := RunPowerShell(BackendProcessFilter() +
+    'if ($procs) { exit 1 } else { exit 0 }');
+  Result := Code = 1;
+end;
+
+function StopBackend(): Boolean;
+var
+  Code: Integer;
+  Attempt: Integer;
+begin
+  Result := False;
+  if not IsBackendRunning() then begin Result := True; Exit; end;
+  Code := RunPowerShell(BackendProcessFilter() +
+    'foreach ($p in $procs) { taskkill /PID $p.ProcessId /T /F | Out-Null }; exit 0');
+  if Code <> 0 then Exit;
+  for Attempt := 1 to 12 do begin
+    if not IsBackendRunning() then begin Result := True; Exit; end;
+    Sleep(250);
+  end;
+end;
+
+procedure UpdateBackendStatus();
+begin
+  if BackendStatus = nil then Exit;
+  if IsBackendRunning() then begin
+    BackendStatus.Caption := CustomMessage('BackendRunningLabel');
+    BackendStopButton.Enabled := True;
+  end else begin
+    BackendStatus.Caption := CustomMessage('BackendClosedLabel');
+    BackendStopButton.Enabled := False;
+  end;
+end;
+
+procedure BackendStopClick(Sender: TObject);
+begin
+  BackendStopButton.Enabled := False;
+  BackendRetryButton.Enabled := False;
+  if StopBackend() then
+    BackendStatus.Caption := CustomMessage('BackendClosedLabel')
+  else
+    BackendStatus.Caption := CustomMessage('BackendStopFailedLabel');
+  BackendRetryButton.Enabled := True;
+end;
+
+procedure BackendRetryClick(Sender: TObject);
+begin
+  UpdateBackendStatus();
+end;
 
 procedure ThemeText(Control: TControl);
 var
@@ -157,10 +260,39 @@ begin
   BrowseFace.Caption := ButtonCaption(WizardForm.DirBrowseButton.Caption);
 end;
 
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (BackendPage <> nil) and (CurPageID = BackendPage.ID) then
+    if IsBackendRunning() then begin
+      if StopBackend() then
+        BackendStatus.Caption := CustomMessage('BackendClosedLabel')
+      else begin
+        BackendStatus.Caption := CustomMessage('BackendStopFailedLabel');
+        Result := False;
+      end;
+    end;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (BackendPage <> nil) and (PageID = BackendPage.ID) and not BackendInitialRunning;
+end;
+
 #ifdef UIPreview
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := CustomMessage('PreviewOnly');
+end;
+#else
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  { 目标目录此时已确定；欢迎页之后用户可能又启动了后台，这里再静默关闭
+    一次，失败才用中文错误页。 }
+  BackendRoot := ExpandConstant('{app}');
+  if IsBackendRunning() and not StopBackend() then
+    Result := CustomMessage('BackendPrepareFailed');
 end;
 #endif
 
@@ -225,6 +357,37 @@ begin
   BackFace := ButtonFace(WizardForm.BackButton, False);
   CancelFace := ButtonFace(WizardForm.CancelButton, False);
   BrowseFace := ButtonFace(WizardForm.DirBrowseButton, False);
+  { 安装器启动即检测后台；运行中则在欢迎页后显示同风格检查页。
+    初始化阶段目标目录常量尚不可用，按注册表记录的已安装目录检测。 }
+  BackendRoot := ReadInstalledRoot();
+  BackendInitialRunning := IsBackendRunning();
+  BackendPage := CreateCustomPage(wpWelcome, CustomMessage('BackendPageCaption'),
+    CustomMessage('BackendPageDescription'));
+  BackendStatus := TNewStaticText.Create(BackendPage);
+  BackendStatus.Parent := BackendPage.Surface;
+  BackendStatus.SetBounds(0, ScaleY(8), BackendPage.SurfaceWidth, ScaleY(96));
+  BackendStatus.AutoSize := False;
+  BackendStatus.WordWrap := True;
+  BackendStatus.Font.Name := CustomMessage('UIFont');
+  BackendStatus.Font.Size := 10;
+  BackendStatus.Font.Color := $00B670FF;
+  BackendStopButton := TNewButton.Create(BackendPage);
+  BackendStopButton.Parent := BackendPage.Surface;
+  BackendStopButton.SetBounds(0, BackendStatus.Top + BackendStatus.Height + ScaleY(16),
+    ScaleX(250), ScaleY(32));
+  BackendStopButton.Caption := CustomMessage('BackendStopButton');
+  BackendStopButton.Font.Name := CustomMessage('UIFont');
+  BackendStopButton.Font.Color := $00B670FF;
+  BackendStopButton.OnClick := @BackendStopClick;
+  BackendRetryButton := TNewButton.Create(BackendPage);
+  BackendRetryButton.Parent := BackendPage.Surface;
+  BackendRetryButton.SetBounds(BackendStopButton.Left + BackendStopButton.Width + ScaleX(12),
+    BackendStopButton.Top, ScaleX(120), ScaleY(32));
+  BackendRetryButton.Caption := CustomMessage('BackendRetryButton');
+  BackendRetryButton.Font.Name := CustomMessage('UIFont');
+  BackendRetryButton.Font.Color := $00B670FF;
+  BackendRetryButton.OnClick := @BackendRetryClick;
+  UpdateBackendStatus();
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
