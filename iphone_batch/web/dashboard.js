@@ -1407,8 +1407,9 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
      const date=document.createElement('td');row.append(date);
      const st=document.createElement('td');row.append(st);
      const sentCell=document.createElement('td');row.append(sentCell);
-     const failedCell=document.createElement('td');row.append(failedCell);
+     const repliedCell=document.createElement('td');row.append(repliedCell);
      const unsentCell=document.createElement('td');row.append(unsentCell);
+     const replyRateCell=document.createElement('td');row.append(replyRateCell);
      const action=document.createElement('td');
      const toggle=document.createElement('button');toggle.type='button';toggle.className='secondary';
      action.append(toggle);row.append(action);
@@ -1425,15 +1426,17 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
      +(task.schedule?` · 每日 ${task.schedule.window_start}–${task.schedule.window_end} · 每台≤${task.schedule.per_hour}条/时`:'')
      +(task.status==='scheduled'?' · '+new Date(task.due_at*1000).toLocaleTimeString():'');
     row.cells[2].textContent=String(task.sent);
-    row.cells[3].textContent=String(task.failed);
-    row.cells[4].textContent=String(unsent);
-    row.cells[5].querySelector('button').textContent=expandedTasks.has(task.id)?'收起':'展开';
+    // 用户于 2026-12-05 指定：已发送数右侧显示回复数；失败数与未发送数合并为“未发送”；回复率放在未发送与操作之间，精确到 0.1%。
+    row.cells[3].textContent=String(task.replied??0);
+    row.cells[4].textContent=String(Math.max(0,(task.total||0)-(task.sent||0)));
+    row.cells[5].textContent=task.sent?Number(task.reply_rate||0).toFixed(1)+'%':'—';
+    row.cells[6].querySelector('button').textContent=expandedTasks.has(task.id)?'收起':'展开';
     ordered.push(row);
     if(expandedTasks.has(task.id)){
      let expandRow=expandRows.get(task.id);
      if(!expandRow){
       expandRow=document.createElement('tr');expandRow.className='task-expand-row';expandRow.dataset.expandFor=task.id;
-      const cell=document.createElement('td');cell.colSpan=6;expandRow.append(cell);
+      const cell=document.createElement('td');cell.colSpan=7;expandRow.append(cell);
      }
      const cell=expandRow.cells[0];
      const detail=taskDetails.get(task.id);

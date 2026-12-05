@@ -42,6 +42,12 @@ def _epoch(value):
         return 0
 
 
+def _phone_key(value):
+    """Normalise a phone number for reply matching (keeps a leading +)."""
+    digits = re.sub(r"\D", "", str(value or ""))
+    return "+" + digits if digits else ""
+
+
 def _scheduled_epoch(value):
     if not isinstance(value, str) or len(value) > 64:
         raise ValueError("定时开始时间无效")
@@ -129,6 +135,7 @@ class SmsTaskRunner:
         self.jobs = {}
         self.active_id = None
         self.halt = threading.Event()
+        self._reply_cache = (0.0, set())
         self._load()
 
     def _path(self, identifier):
@@ -351,19 +358,52 @@ class SmsTaskRunner:
             jobs = sorted(self.jobs.values(), key=lambda row: row.get("created_at", ""), reverse=True)
             return [self._public(job) for job in jobs[:max(1, min(int(limit), 100))]]
 
+    def _reply_index(self):
+        """(device, 号码) 集合：短信账本里存在 incoming 消息的会话。
+
+        用户于 2026-12-05 指定任务列表显示回复数与回复率。回复数按号码去重，
+        数据源为 message-ledger 中 side=incoming 的消息；扫描结果缓存 60 秒，
+        避免每次刷新任务列表都重读全部账本。
+        """
+        now = time.monotonic()
+        cached_at, cached = self._reply_cache
+        if cached_at and now - cached_at < 60:
+            return cached
+        directory = self.root.parent / 'message-ledger'
+        incoming = set()
+        if directory.is_dir():
+            for path in directory.glob('*.json'):
+                try:
+                    value = json.loads(path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    continue
+                device = value.get('device')
+                contact = _phone_key(value.get('contact'))
+                if not device or not contact:
+                    continue
+                if any(message.get('side') == 'incoming' for message in value.get('messages') or []):
+                    incoming.add((device, contact))
+        self._reply_cache = (now, incoming)
+        return incoming
+
     def daily_summary(self, day=None):
         with self.lock:
             jobs=[job for job in self.jobs.values() if
                   (job.get('created_at','')[:10] == day if day else True)]
+            incoming = self._reply_index()
             rows=[]
             for job in jobs:
                 items=job.get('items',[])
                 sent=[item for item in items if item.get('status')=='sent_verified']
                 failed=[item for item in items if item.get('status') in ('failed','uncertain','skipped') or item.get('phase')=='return_failed']
                 detailed=sum(bool(item.get('had_existing_conversation')) for item in sent)
+                replied=len({_phone_key(item.get('number')) for item in sent
+                             if (item.get('device'), _phone_key(item.get('number'))) in incoming})
+                reply_rate=round(replied/len(sent)*100, 1) if sent else 0.0
                 rows.append({'id':job['id'],'name':job.get('name',''),'date':job.get('created_at','')[:10],
                     'status':job.get('status'),'created_at':job.get('created_at'),
                     'due_at':job.get('due_at'),'total':len(items),'sent':len(sent),'failed':len(failed),
+                    'replied':replied,'reply_rate':reply_rate,
                     'detailed':detailed,'new':len(sent)-detailed,
                     'failed_numbers':[{'number':i.get('number'),'device':i.get('device'),'error':i.get('error')} for i in failed]})
         # 用户于 2026-12-02 指定：任务列表按创建日期倒序，最新任务排最上。

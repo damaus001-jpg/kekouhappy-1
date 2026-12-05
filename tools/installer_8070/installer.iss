@@ -394,7 +394,7 @@ begin
     CustomMessage('BackendPageDescription'));
   BackendStatus := TNewStaticText.Create(BackendPage);
   BackendStatus.Parent := BackendPage.Surface;
-  BackendStatus.SetBounds(0, ScaleY(8), BackendPage.SurfaceWidth, ScaleY(96));
+  BackendStatus.SetBounds(0, ScaleY(8), BackendPage.SurfaceWidth, ScaleY(48));
   BackendStatus.AutoSize := False;
   BackendStatus.WordWrap := True;
   BackendStatus.Font.Name := CustomMessage('UIFont');
