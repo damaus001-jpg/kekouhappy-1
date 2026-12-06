@@ -11,7 +11,8 @@ const {ensureBrowser,localJson,CDP}=require('./gpt_browser.cjs');
   await client.evaluate(`const style=document.createElement('style');style.textContent=${JSON.stringify(css)};document.head.append(style);
    const fixture=document.createElement('style');fixture.textContent='body{margin:0;padding-top:1000px;padding-bottom:400px}main{height:600px!important;min-height:0!important}.work-panel{height:560px!important;min-height:0!important;overflow:auto!important}#messages{height:150px!important;min-height:150px!important;max-height:150px!important;flex:none!important;overflow:auto!important}.message{flex-shrink:0}';document.head.append(fixture);true`);
   const foreground=fs.readFileSync(path.join(__dirname,'web/foreground.js'),'utf8');
-  const apply=foreground.slice(foreground.indexOf(' function applyForeground('),foreground.indexOf(' window.ForegroundSync=new'));
+  const apply=foreground.slice(0,foreground.indexOf('class ForegroundSyncController'))+
+   foreground.slice(foreground.indexOf(' function applyForeground('),foreground.indexOf(' window.ForegroundSync=new'));
   await client.evaluate(fs.readFileSync(path.join(__dirname,'web/workspace.js'),'utf8')+`
    const memory=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>memory.get(k)||null,setItem:(k,v)=>memory.set(k,v),removeItem:k=>memory.delete(k)}});
    const active='D',number='+12025550123';workspaceDevice='D';window.ForegroundSync={number,activity(){}};

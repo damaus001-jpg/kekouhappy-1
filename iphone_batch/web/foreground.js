@@ -6,6 +6,14 @@ function wallReadingSignature(rows){
   row.bubble_status?.delivery,row.bubble_status?.sending_method,row.bubble_status?.read_time]));
 }
 const wallNumberKey=number=>String(number||'').replace(/\D/g,'');
+function savedCoversReadingRows(saved,visible){
+ if(!visible.length)return true;
+ let next=0;
+ for(const row of saved||[]){
+  if(readingRowsMatch(row,visible[next])&&++next===visible.length)return true;
+ }
+ return false;
+}
 class ForegroundSyncController {
  constructor({request,context,apply,status,baseline=()=>[],clock=()=>Date.now(),client=crypto.randomUUID(),signature=()=>'',afterPaint=callback=>callback()}){
    Object.assign(this,{request,context,apply,status,baseline,clock,client,signature,afterPaint});
@@ -330,7 +338,7 @@ class ForegroundSyncController {
     const cached=result.conversations?.find(record=>wallNumberKey(record.phone_number)===wallNumberKey(this.number));
     this.attempt.baseline=wallReadingSignature(cached?.messages);
    }
-   if(result.conversations)this.apply(result);
+   if(result.conversations||result.visible_window)this.apply(result);
    if(result.phase==='input_paused'){this.inputPaused=true;this.finishAttempt('paused');}
    const labels={identified:'已识别号码，准备自动读取',not_found:'本次未识别，等待下一次手机画面点击',awaiting_tap:'点击手机会话以识别号码',saved:'已同步，等待新消息',waiting:result.message||'已同步，等待新消息',
     changed:'发现变化，准备补读',unconfirmed:'气泡衔接未确认，历史已保留',seeking:'等待打开短信会话',
@@ -347,15 +355,23 @@ if(typeof module!=='undefined'&&module.exports)module.exports={ForegroundSyncCon
 else {
  const status=document.getElementById('foreground-status'),resume=document.getElementById('foreground-resume');
  function applyForeground(result){
-  if(result.phase==='reading_progress'){
-   const value=result.progress;
+  const visibleWindow=result.phase==='unconfirmed'?result.visible_window:null;
+  if(result.phase==='reading_progress'||visibleWindow){
+   const value=visibleWindow||result.progress;
    if(value.device!==workspaceDevice||workspaceDevice!==active)return;
+   const number=wallNumberKey(value.phone_number);
+   if(visibleWindow&&(workspaceBusy||phonePastePending||!number||
+     number!==wallNumberKey(result.phone_number)||number!==wallNumberKey(window.ForegroundSync.number)||
+     !Array.isArray(value.messages)||!value.messages.length))return;
    window.ForegroundSync.number=value.phone_number;
-   const sameNumber=String(currentConversation?.phone_number||'').replace(/\D/g,'')===String(value.phone_number||'').replace(/\D/g,'');
-   const rows=mergeReadingRows(sameNumber?currentConversation.messages:[],value.messages,{progress:true});
-   const conversation={id:'live:'+value.read_id,phone_number:value.phone_number,contact:value.contact,
-    messages:rows,ui_reading:true,source:'native-reading-progress',
-    scope:'已显示 '+rows.length+' 条；正在补充读取，已有历史保留。'};
+   const sameNumber=wallNumberKey(currentConversation?.phone_number)===number;
+   const rows=visibleWindow?value.messages:mergeReadingRows(sameNumber?currentConversation.messages:[],value.messages,{progress:true});
+   const id=visibleWindow?'live-window:'+number:'live:'+value.read_id;
+   if(visibleWindow&&currentConversationId===id&&wallReadingSignature(currentConversation?.messages)===wallReadingSignature(rows))return;
+   const scope='已显示 '+rows.length+' 条；'+(visibleWindow?'待核对保存。':'正在补充读取，已有历史保留。');
+   const conversation={id,phone_number:value.phone_number,contact:value.contact,messages:rows,ui_reading:true,
+    source:visibleWindow?'native-visible-window':'native-reading-progress',scope};
+   if(visibleWindow)++workspaceRevision;
    savedConversations=savedConversations.filter(c=>!c.ui_reading);
    savedConversations.unshift(conversation);currentConversationId=conversation.id;
    renderConversation({preserveInput:sameNumber});
@@ -376,11 +392,20 @@ else {
   const finishingRead=currentConversation?.ui_reading===true;
   if(workspaceBusy||phonePastePending||workspaceDevice!==active)return;
   const records=result.conversations||[];
-  if(result.phase==='identified'&&!records.length&&currentConversation)return;
-  const sameContact=records[0]&&String(currentConversation?.phone_number||'').replace(/\D/g,'')===String(records[0].phone_number||'').replace(/\D/g,'');
-  // 阅读区与墙上同源：后端保存结果即权威数据，直接替换旧渲染。
-  // 旧逻辑把当前渲染与后端记录合并，历史残留（手机 4 条、阅读区 7 条）
-  // 会一直被保留（用户 2026-12-03 实机反馈）。
+  const displayedNumber=wallNumberKey(currentConversation?.phone_number);
+  const recordNumber=wallNumberKey(records[0]?.phone_number);
+  const resultNumber=wallNumberKey(result.phone_number)||recordNumber;
+  const sameContact=!!displayedNumber&&displayedNumber===recordNumber;
+  if(result.phase==='identified'&&!records.length&&currentConversation&&(!resultNumber||resultNumber===displayedNumber))return;
+  if(finishingRead&&displayedNumber&&resultNumber===displayedNumber&&(!recordNumber||sameContact)){
+   const confirmed=result.phase==='saved'||result.phase==='send_saved';
+   if(!confirmed||!savedCoversReadingRows(records[0]?.messages,currentConversation.messages)){
+    const scope='已显示 '+currentConversation.messages.length+' 条，新增气泡待核对保存。';
+    if(currentConversation.scope!==scope){currentConversation.scope=scope;notice(scope);}
+    return;
+   }
+  }
+  // 已保存序列覆盖当前会话的进度后，直接用保存数据替换阅读区。
   if(result.confirmed_receipt_id){
    readingOutgoingRows(workspaceDevice,result.phone_number,records[0]?.messages||[]);
    saveOutgoingReceipts(workspaceDevice,result.phone_number,

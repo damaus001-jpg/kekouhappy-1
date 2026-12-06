@@ -120,6 +120,66 @@ def append_verified_window(history, window, *, skip_known_attachments=True):
     return unmatched()
 
 
+def _same_verified_occurrence(saved, observed):
+    clock = normalize_time(saved.get('time'))
+    if (key(saved) != key(observed) or not isinstance(clock, str)
+            or not clock or 'T' in clock or clock != normalize_time(observed.get('time'))):
+        return False
+    old_date, new_date = saved.get('date'), observed.get('date')
+    if old_date and new_date and old_date != new_date:
+        return False
+    return bool((old_date and old_date == new_date)
+                or (saved.get('element_id') and saved['element_id'] == observed.get('element_id')))
+
+
+def history_backfill_offset(history, window):
+    """Find a single ordered placement of the saved history after an earlier prefix."""
+    if not history or len(window) <= len(history):
+        return None
+    old, new = list(map(key, history)), list(map(key, window))
+    positions = [i for i in range(len(new) - len(old) + 1) if new[i:i + len(old)] == old]
+    if len(positions) != 1 or positions[0] == 0:
+        return None
+    start = positions[0]
+    if start + len(old) == len(new) or any(entry in old for entry in new[:start]):
+        return None
+    return start
+
+
+def backfill_verified_window(history, window):
+    """Extend both ends when verified occurrences cover the entire saved history."""
+    start = history_backfill_offset(history, window)
+    if start is None:
+        return None
+    if len(history) == 1:
+        day = history[0].get('date')
+        if not isinstance(day, str) or len(day) != 10 or day != window[start].get('date'):
+            return None
+    if not all(_same_verified_occurrence(saved, observed) for saved, observed in zip(history, window[start:])):
+        return None
+    merged, aligned = append_verified_window(history, window[start:])
+    if not aligned:
+        return None
+    for saved, observed in zip(history, merged):
+        if saved.get('date') and not observed.get('date'):
+            for field in DATE_FIELDS:
+                observed[field] = saved.get(field)
+    return deepcopy(window[:start]) + merged
+
+
+def unresolved_windows(pending, messages):
+    """Retain observations that have no single matching position in the saved timeline."""
+    unresolved = []
+    for item in pending:
+        rows = item.get('messages') or []
+        matches = sum(all(_same_verified_occurrence(saved, observed)
+                          for saved, observed in zip(messages[i:i + len(rows)], rows))
+                      for i in range(len(messages) - len(rows) + 1)) if rows else 0
+        if matches != 1:
+            unresolved.append(item)
+    return unresolved
+
+
 class MessageLedger:
     def __init__(self, root):
         self.directory = Path(root) / 'workspace' / 'message-ledger'

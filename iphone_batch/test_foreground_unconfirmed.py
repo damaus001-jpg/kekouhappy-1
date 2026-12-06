@@ -94,6 +94,113 @@ class UnconfirmedReadingTests(unittest.TestCase):
         self.assertEqual(self.calls.count('auto_read'), 2)
         self.assertEqual(self.tick(observation(['New arrival']), advance=10)['phase'], 'changed')
 
+    def surrounding_window(self, texts, *, read_mode='ax-two-pass', upper_stop='top_within_three'):
+        capture = observation(texts)
+        for message in capture['messages']:
+            text = message['text']
+            message.update(
+                side='outgoing' if text in ('A', 'C') else 'incoming',
+                time={'A': '9:58 AM', 'B': '10:00 AM', 'C': '10:01 AM', 'D': '10:03 AM'}.get(text, '9:00 AM'),
+                element_id='element-' + text, date='2026-12-05',
+                date_source='ui_separator', date_label='December 5, 2026',
+            )
+        capture.update(
+            context_fingerprint=digest(capture['messages']), bottom_confirmed=True,
+            read_mode=read_mode, stop_reason='bottom_confirmed',
+            traversal={'rounds': [
+                {'summary': {'direction': 'up', 'reason': upper_stop, 'unresolved_intervals': 0}},
+                {'summary': {'direction': 'down', 'reason': 'bottom_confirmed', 'unresolved_intervals': 0}},
+            ]},
+        )
+        return capture
+
+    def reopen_surrounding_pending(self, old_texts=('B', 'C'), *, replaced_anchor=False):
+        identity = {'phone_number': NUMBER, 'contact': NUMBER}
+        old = self.surrounding_window(old_texts)
+        self.service._save_visible_capture('one', NUMBER, identity, old, None)
+        dated_elsewhere = self.surrounding_window(['A', 'B'])
+        for message in dated_elsewhere['messages']:
+            message['date'] = '2026-12-04'
+        pending_full = self.surrounding_window(['A', 'B', 'C', 'D'])
+        if replaced_anchor:
+            pending_full['messages'][1]['element_id'] = 'new-element-B'
+        for pending in (dated_elsewhere, self.surrounding_window(['A', 'B']),
+                        pending_full):
+            ledger = self.service.ledger.load('one', NUMBER)
+            self.service._save_visible_capture('one', NUMBER, identity, pending, ledger,
+                                               reason='Incomplete verification in the previous read')
+        self.body = {'client': 'test', 'generation': self.body['generation'] + 1}
+        self.responses.append({'found': True, 'phone_number': NUMBER})
+        self.assertEqual(self.reader.probe(self.body, 'one', 'base')['phase'], 'identified')
+        ledger = self.service.ledger.load('one', NUMBER)
+        self.assertFalse(ledger['baseline_complete'])
+        self.assertEqual(len(ledger['pending_windows']), 3)
+        return ledger
+
+    def test_reopen_verifies_and_saves_both_ends_of_short_incomplete_history(self):
+        before = self.reopen_surrounding_pending()
+        latest = self.surrounding_window(['A', 'B', 'C', 'D'])
+        latest['messages'][1].update(date=None, date_label='Today')
+        latest['context_fingerprint'] = digest(latest['messages'])
+        result = self.tick(latest)
+        self.assertEqual(self.calls[-1], 'auto_read')
+        self.assertEqual(result['phase'], 'saved')
+        after = self.service.ledger.load('one', NUMBER)
+        archive = result['conversations'][0]['messages']
+        for rows in (after['messages'], archive):
+            self.assertEqual([message['text'] for message in rows], ['A', 'B', 'C', 'D'])
+            self.assertEqual([message['sequence'] for message in rows], [1, 2, 3, 4])
+            self.assertEqual([message['message_id'] for message in rows[1:3]],
+                             [message['message_id'] for message in before['messages']])
+            self.assertEqual(rows[1]['date'], '2026-12-05')
+        self.assertTrue(after['overlap_confirmed'])
+        self.assertEqual(after['pending_windows'], before['pending_windows'][:1])
+
+    def test_surrounding_window_stays_pending_without_complete_boundary_and_anchor_evidence(self):
+        early = self.surrounding_window(['A', 'B', 'C', 'D'], upper_stop='history_overlap_verified')
+        short = self.surrounding_window(['A', 'B', 'C', 'D'], read_mode='ax-first-tail')
+        conflicting = self.surrounding_window(['A', 'B', 'C', 'D'])
+        conflicting['messages'][1]['date'] = '2026-12-04'
+        for reason, capture in (('early stop', early), ('short read', short), ('conflicting date', conflicting)):
+            with self.subTest(reason=reason):
+                before = self.reopen_surrounding_pending()
+                result = self.tick(capture)
+                self.assertEqual(self.calls[-1], 'auto_read')
+                self.assertEqual(result['phase'], 'unconfirmed')
+                if reason != 'conflicting date':
+                    self.assertNotIn('visible_window', result)
+                after = self.service.ledger.load('one', NUMBER)
+                self.assertEqual(after['messages'], before['messages'])
+                self.assertEqual(after['pending_windows'][:-1], before['pending_windows'])
+                self.assertEqual([m['text'] for m in result['conversations'][0]['messages']], ['B', 'C'])
+
+    def test_single_saved_bubble_can_match_absolute_day_and_clock_without_stable_element_id(self):
+        before = self.reopen_surrounding_pending(('B',), replaced_anchor=True)
+        latest = self.surrounding_window(['A', 'B', 'C', 'D'])
+        latest['messages'][1].update(element_id='new-element-B', time='10:00\u202fAM')
+        latest['context_fingerprint'] = digest(latest['messages'])
+        result = self.tick(latest)
+        self.assertEqual(self.calls[-1], 'auto_read')
+        self.assertEqual(result['phase'], 'saved')
+        rows = result['conversations'][0]['messages']
+        self.assertEqual([message['text'] for message in rows], ['A', 'B', 'C', 'D'])
+        self.assertEqual(rows[1]['message_id'], before['messages'][0]['message_id'])
+
+    def test_single_saved_bubble_remains_pending_with_element_id_and_clock_but_no_absolute_day(self):
+        before = self.reopen_surrounding_pending(('B',))
+        latest = self.surrounding_window(['A', 'B', 'C', 'D'])
+        latest['messages'][1].update(date=None, date_label='Today')
+        latest['context_fingerprint'] = digest(latest['messages'])
+        result = self.tick(latest)
+        self.assertEqual(self.calls[-1], 'auto_read')
+        self.assertEqual(result['phase'], 'unconfirmed')
+        rows = result['conversations'][0]['messages']
+        self.assertEqual([message['message_id'] for message in rows], [before['messages'][0]['message_id']])
+        self.assertEqual([message['text'] for message in rows], ['B'])
+        visible = result['visible_window']
+        self.assertEqual((visible['device'], visible['phone_number']), ('one', NUMBER))
+        self.assertEqual([message['text'] for message in visible['messages']], ['A', 'B', 'C', 'D'])
+
 
 if __name__ == '__main__':
     unittest.main()

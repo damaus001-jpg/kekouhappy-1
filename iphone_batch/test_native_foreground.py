@@ -180,6 +180,31 @@ class NativeForegroundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(service.moves), 1)
         self.assertFalse(service.monitoring)
 
+    async def test_probe_recovery_restarts_from_bottom_when_first_and_next_are_silent(self):
+        class StuckInspector(Inspector):
+            async def move_focus(self, direction):
+                if direction == Direction.Last:
+                    self.silent = False
+                await super().move_focus(direction)
+
+        service = StuckInspector(['Back, Button', HEADER, 'Message, iMessage'], silent=True)
+        first = await probe_title(service)
+        self.assertEqual((first['reason'], first['elements_checked']), ('timeout', 0))
+        self.assertEqual(service.moves, [Direction.First])
+
+        recovered = await probe_title(service, recover_first=True)
+        self.assertEqual(recovered['phone_number'], NUMBER)
+        self.assertEqual(recovered['elements_checked'], 2)
+        self.assertEqual(service.moves, [Direction.First, Direction.Last, Direction.First, Direction.Next])
+        self.assertFalse(service.monitoring)
+
+    async def test_probe_recovery_stops_after_absolute_moves_on_a_silent_phone(self):
+        service = Inspector([HEADER], silent=True)
+        result = await probe_title(service, recover_first=True)
+        self.assertEqual((result['reason'], result['elements_checked']), ('timeout', 0))
+        self.assertEqual(service.moves, [Direction.Last, Direction.First])
+        self.assertFalse(service.monitoring)
+
     async def test_reverse_read_keeps_photos_duplicates_and_date(self):
         service = Inspector(['Back, Button', HEADER, 'Nov 15, 2026',
             NUMBER + ', Okay, 10:00', NUMBER + ', Okay, 10:00',

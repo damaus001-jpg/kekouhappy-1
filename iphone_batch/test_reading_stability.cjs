@@ -8,7 +8,8 @@ const {ensureBrowser,localJson,CDP}=require('./gpt_browser.cjs');
   const html=fs.readFileSync(path.join(__dirname,'web/workspace.html'),'utf8');
   await client.evaluate(`document.body.innerHTML=${JSON.stringify(html.match(/<body[^>]*>([\s\S]*)<\/body>/i)[1].replace(/<script[\s\S]*?<\/script>/gi,''))};true`);
   const foreground=fs.readFileSync(path.join(__dirname,'web/foreground.js'),'utf8');
-  const apply=foreground.slice(foreground.indexOf(' function applyForeground('),foreground.indexOf(' window.ForegroundSync=new'));
+  const apply=foreground.slice(0,foreground.indexOf('class ForegroundSyncController'))+
+   foreground.slice(foreground.indexOf(' function applyForeground('),foreground.indexOf(' window.ForegroundSync=new'));
   const result=await client.evaluate(fs.readFileSync(path.join(__dirname,'web/workspace.js'),'utf8')+`
    const memory=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>memory.get(k)||null,setItem:(k,v)=>memory.set(k,v),removeItem:k=>memory.delete(k)}});
    const active='D',number='+12086508575';workspaceDevice='D';window.ForegroundSync={number,activity(){}};

@@ -13,10 +13,25 @@ import uuid
 from message_archive import conversations, archive_reading
 from translation import load_config, Translator, TranslationError
 from send_policy import validate_send_text
-from message_ledger import MessageLedger, append_window, append_verified_window
+from message_ledger import (MessageLedger, append_window, append_verified_window,
+                            backfill_verified_window, unresolved_windows)
 from message_backup import read_snapshot
 
 ROOT = Path(__file__).resolve().parent / '.device-data'
+
+
+def verified_full_capture(value):
+    if (value.get('read_mode') != 'ax-two-pass' or not value.get('bounded_complete')
+            or not value.get('bottom_confirmed') or not value.get('context_fingerprint')
+            or value.get('unclassified')):
+        return False
+    rounds = (value.get('traversal') or {}).get('rounds') or []
+    if len(rounds) != 2:
+        return False
+    up, down = (round_['summary'] for round_ in rounds)
+    return (up['direction'] == 'up' and up['reason'] in ('top_within_three', 'focus_cycle_verified')
+            and down['direction'] == 'down' and down['reason'] == 'bottom_confirmed'
+            and up['unresolved_intervals'] == down['unresolved_intervals'] == 0)
 
 
 class WorkspaceService:
@@ -412,8 +427,15 @@ class WorkspaceService:
         history = prior.get('messages', []) if prior else []
         snapshot = (prior or {}).get('snapshot') or {}
         pending = list((prior or {}).get('pending_windows', []))
+        full_capture = verified_full_capture(current)
         if history:
             merged, aligned = append_verified_window(history, window)
+            if (not aligned and not reason and not prior.get('baseline_complete')
+                    and full_capture):
+                backfilled = backfill_verified_window(history, window)
+                if backfilled is not None:
+                    merged, aligned = backfilled, True
+                    pending = unresolved_windows(pending, window)
         else:
             merged, aligned = window, True
         merge_elapsed = time.monotonic() - began
@@ -458,10 +480,14 @@ class WorkspaceService:
                    'write': round(write_elapsed - commit_elapsed, 4),
                    'archive': round(archive_elapsed - write_elapsed, 4),
                    'remember': round(total_elapsed - archive_elapsed, 4)}
-        return {'conversation_id': Path(translated['output']).stem, 'contact': identity['contact'],
-                'phone_number': contact, 'message_count': len(display_messages), 'scope': scope,
-                'history_complete': False, 'baseline_complete': value['baseline_complete'],
-                'mode': 'visible-only', 'added': len(window), 'timings': timings}
+        result = {'conversation_id': Path(translated['output']).stem, 'contact': identity['contact'],
+                  'phone_number': contact, 'message_count': len(display_messages), 'scope': scope,
+                  'history_complete': False, 'baseline_complete': value['baseline_complete'],
+                  'mode': 'visible-only', 'added': len(window), 'timings': timings}
+        if not aligned and full_capture:
+            result['visible_window'] = {'device': device, 'phone_number': contact,
+                                        'contact': identity['contact'], 'messages': window}
+        return result
 
     def capture_complete(self, device, base, *, expected_contact=None, reason='manual-full'):
         with self.phone_lock:

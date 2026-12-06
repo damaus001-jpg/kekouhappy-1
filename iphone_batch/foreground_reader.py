@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 from message_archive import conversations
-from message_ledger import append_verified_window, key, window_overlaps
+from message_ledger import append_verified_window, history_backfill_offset, key, window_overlaps
 from pairing_patch import PhoneTrustRequired
 from wall_timing import WallTiming, wall_attempt_id
 
@@ -279,10 +279,12 @@ class ForegroundReader:
             if cancelled():
                 raise ReadingCancelled()
             if not result.get('found'):
+                elements_checked = result.get('elements_checked', 0)
                 if attempt_id:
                     self.timing.record(event='identify', device=device, phase='not_found',
-                                       seconds=round(identify_elapsed, 3), **trace)
-                return {'phase': 'not_found', 'elements_checked': result.get('elements_checked', 0)}
+                                       reason=result.get('reason'), elements_checked=elements_checked,
+                                       probe_attempt=attempt, seconds=round(identify_elapsed, 3), **trace)
+                return {'phase': 'not_found', 'elements_checked': elements_checked}
             state.number = result['phone_number']
             state.contact = result.get('contact') or state.number
             state.needs_read = True
@@ -293,9 +295,13 @@ class ForegroundReader:
             if prior.get('overlap_confirmed') is False and prior.get('pending_windows') and prior.get('last_window'):
                 state.unconfirmed_window = [dict(m) for m in prior['last_window']]
                 state.attempts = 2
-                state.needs_read = False
+                # A previously read window surrounding a short incomplete ledger
+                # merits a fresh full capture before falling back to tail watching.
+                state.needs_read = (not prior.get('baseline_complete') and
+                                    history_backfill_offset(prior.get('messages', []), prior['last_window']) is not None)
             self.timing.record(event='identify', device=device, number=state.number,
-                               phase='identified', seconds=round(identify_elapsed, 3), **trace)
+                               phase='identified', elements_checked=result.get('elements_checked', 0),
+                               probe_attempt=attempt, seconds=round(identify_elapsed, 3), **trace)
             return {'phase': 'identified', 'phone_number': state.number,
                     'conversations': self._records(device, state.number), 'next_seconds': .3,
                     'timings': {'identify_seconds': round(identify_elapsed, 3)}}
@@ -607,6 +613,8 @@ class ForegroundReader:
                 records = self._records(device, state.number)
                 if records:
                     response['conversations'] = records
+            if saved.get('visible_window'):
+                response['visible_window'] = saved['visible_window']
             return response
         except PhoneTrustRequired as error:
             return {'phase': 'cancelled'} if cancelled() else {'phase': 'trust_required', 'message': str(error)}

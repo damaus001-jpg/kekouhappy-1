@@ -109,6 +109,26 @@ async def lock_sms_audit_target(service):
         return False
 
 
+async def _move_probe_focus(service, direction, *, previous=None, timeout=.2):
+    async with asyncio.timeout(timeout):
+        if direction == Direction.Next:
+            await service.move_focus_next()
+        else:
+            await service.move_focus(direction)
+        while True:
+            name, args = await service._event_queue.get()
+            if name != 'hostInspectorCurrentElementChanged:':
+                continue
+            data = deserialize_object(service._extract_event_payload(args))
+            items = data if isinstance(data, list) else [data]
+            if not items:
+                continue
+            item = items[0]
+            key = (item.platform_identifier, item.caption)
+            if key != previous:
+                return item, key
+
+
 async def _probe_once(service, *, recover_first=False):
     count, monitoring = 0, False
     seen = []
@@ -123,32 +143,29 @@ async def _probe_once(service, *, recover_first=False):
             await service.set_monitored_event_type()
             while not service._event_queue.empty():
                 service._event_queue.get_nowait()
+        if recover_first:
+            # A stuck inspector may ignore both First and a relative Next.
+            # Anchor at the bottom before returning to the title from the top.
+            await asyncio.sleep(.15)
+            while not service._event_queue.empty():
+                service._event_queue.get_nowait()
+            try:
+                await _move_probe_focus(service, Direction.Last, timeout=.65)
+            except TimeoutError:
+                pass  # Last can already be focused. First is an absolute move.
+            while not service._event_queue.empty():
+                service._event_queue.get_nowait()
         previous = None
         while count < 5:
-            async with asyncio.timeout(.2):
-                if (count == 0 and not recover_first) or (count == 1 and recover_first):
-                    await service.move_focus(Direction.First)
-                else:
-                    await service.move_focus_next()
-                while True:
-                    name, args = await service._event_queue.get()
-                    if name != 'hostInspectorCurrentElementChanged:':
-                        continue
-                    data = deserialize_object(service._extract_event_payload(args))
-                    items = data if isinstance(data, list) else [data]
-                    if not items:
-                        continue
-                    item = items[0]
-                    key = (item.platform_identifier, item.caption)
-                    if key != previous:
-                        break
-                previous = key
-                count += 1
-                seen.append(item.caption or '')
-                number = title_number(item.caption)
-                if number:
-                    contact = next(item.caption.partition(marker)[0].strip() for marker, _ in TITLE_MARKERS if marker in item.caption)
-                    return {'found': True, 'phone_number': number, 'contact': contact, 'elements_checked': count}
+            direction = Direction.First if count == 0 else Direction.Next
+            item, previous = await _move_probe_focus(
+                service, direction, previous=previous, timeout=.45 if recover_first else .2)
+            count += 1
+            seen.append(item.caption or '')
+            number = title_number(item.caption)
+            if number:
+                contact = next(item.caption.partition(marker)[0].strip() for marker, _ in TITLE_MARKERS if marker in item.caption)
+                return {'found': True, 'phone_number': number, 'contact': contact, 'elements_checked': count}
     except TimeoutError:
         if seen and all(looks_like_status_bar(caption) for caption in seen):
             return {'found': False, 'reason': 'status_bar', 'elements_checked': count}
