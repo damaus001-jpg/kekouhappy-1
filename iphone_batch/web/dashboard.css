@@ -405,6 +405,10 @@ html body .phone-actions .device-setup .device-setup-popover{position:absolute;t
 html body .phone-actions .device-setup:not([open]) .device-setup-popover{display:none}
 html body .phone-actions .device-setup-popover button{margin:0 0 0 8px!important}
 html body .phone-actions .device-setup-popover p{margin:8px 12px 0;color:#000;line-height:1.6;text-align:justify}
+html body .phone-actions .usb-host-isolation{margin-top:10px;padding-top:2px;border-top:1px solid currentColor}
+html body .phone-actions .usb-host-actions{display:flex;flex-wrap:wrap;gap:6px;margin:8px}
+html body .phone-actions .usb-host-actions button{margin:0!important}
+html body .phone-actions .usb-host-actions button[hidden]{display:none!important}
 html body .phone-panel>.section-title .device-setup-icon{display:inline-grid!important}
 html body .phone-panel>.section-title .device-setup-device:not([hidden]){display:inline-block!important}
 #global-monitor .daily-stats{margin-top:50px;padding:10px 12px;border-top:1px solid #3d4632;display:flex;flex-direction:column;align-items:stretch;gap:6px}

@@ -28,6 +28,49 @@ UNREAD_ICON_BADGES_ENABLED = False
 CONTINUOUS_BANNER_MONITOR_ENABLED = False
 
 
+def launch_admin(executable, arguments):
+    import ctypes
+    class ShellExecuteInfo(ctypes.Structure):
+        _fields_ = [
+            ('cbSize', ctypes.c_ulong), ('fMask', ctypes.c_ulong),
+            ('hwnd', ctypes.c_void_p), ('lpVerb', ctypes.c_wchar_p),
+            ('lpFile', ctypes.c_wchar_p), ('lpParameters', ctypes.c_wchar_p),
+            ('lpDirectory', ctypes.c_wchar_p), ('nShow', ctypes.c_int),
+            ('hInstApp', ctypes.c_void_p), ('lpIDList', ctypes.c_void_p),
+            ('lpClass', ctypes.c_wchar_p), ('hkeyClass', ctypes.c_void_p),
+            ('dwHotKey', ctypes.c_ulong), ('hIcon', ctypes.c_void_p),
+            ('hProcess', ctypes.c_void_p),
+        ]
+    info = ShellExecuteInfo()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+    info.lpVerb = 'runas'
+    info.lpFile = str(executable)
+    info.lpParameters = subprocess.list2cmdline(arguments)
+    info.lpDirectory = str(ROOT)
+    info.nShow = 1  # Show the console so its explanations are readable.
+    shell = ctypes.WinDLL('shell32', use_last_error=True)
+    shell.ShellExecuteExW.argtypes = [ctypes.POINTER(ShellExecuteInfo)]
+    shell.ShellExecuteExW.restype = ctypes.c_int
+    if not shell.ShellExecuteExW(ctypes.byref(info)):
+        error = ctypes.get_last_error()
+        if error == 1223:
+            raise ValueError('已取消管理员授权；未做任何修改')
+        raise ctypes.WinError(error)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetProcessId.argtypes = [ctypes.c_void_p]
+    kernel.GetProcessId.restype = ctypes.c_ulong
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.restype = ctypes.c_int
+    try:
+        pid = kernel.GetProcessId(info.hProcess)
+    finally:
+        kernel.CloseHandle(info.hProcess)
+    if not pid:
+        raise ValueError('管理员脚本未成功启动')
+    return pid
+
+
 def discover_for_dashboard():
     """Keep the workbench available when the local Apple USB service is down."""
     try:
@@ -645,6 +688,14 @@ def main():
                     return self.respond(200, path.read_bytes(), assets[self.path])
                 return self.respond(404, {'error': 'asset not found'})
             parsed = urlsplit(self.path)
+            if parsed.path == '/api/apple-usb-hosts':
+                from apple_usb_hosts import status
+                try:
+                    with registry.lock:
+                        known_devices = list(registry.known.values())
+                    return self.respond(200, status(known_devices))
+                except (OSError, ValueError) as exc:
+                    return self.respond(503, {'error': str(exc)})
             if parsed.path == '/api/sms-tasks':
                 query=parse_qs(parsed.query)
                 identifier=query.get('id',[''])[0]
@@ -833,6 +884,18 @@ def main():
                     return self.respond(200,sms_task_runner.cancel_device(identifier,device))
                 except ValueError as exc:
                     return self.respond(400,{'error':str(exc)})
+            if self.path in ('/api/apple-usb-hosts/isolate', '/api/apple-usb-hosts/restore'):
+                try:
+                    if os.name != 'nt':
+                        raise ValueError('此功能仅支持 Windows')
+                    script = ROOT / 'apple_usb_hosts.py'
+                    if not script.is_file():
+                        raise ValueError('苹果 USB 宿主配置程序缺失，请重新安装工作台')
+                    mode = self.path.rsplit('/', 1)[-1]
+                    launch_admin(sys.executable, ['-I', '-B', '-S', str(script), mode])
+                    return self.respond(202, {'message': '请查看管理员窗口。设置完成后，重启 Windows 使配置生效。'})
+                except (ValueError, OSError) as exc:
+                    return self.respond(400, {'error': str(exc)})
             if self.path == '/api/usb-stability/run':
                 try:
                     script = ROOT / 'usb_stability.ps1'
@@ -840,46 +903,8 @@ def main():
                         raise ValueError('USB 稳定性脚本缺失，请重新安装工作台')
                     if os.name != 'nt':
                         raise ValueError('此功能仅支持 Windows')
-                    import ctypes
-                    class ShellExecuteInfo(ctypes.Structure):
-                        _fields_ = [
-                            ('cbSize', ctypes.c_ulong), ('fMask', ctypes.c_ulong),
-                            ('hwnd', ctypes.c_void_p), ('lpVerb', ctypes.c_wchar_p),
-                            ('lpFile', ctypes.c_wchar_p), ('lpParameters', ctypes.c_wchar_p),
-                            ('lpDirectory', ctypes.c_wchar_p), ('nShow', ctypes.c_int),
-                            ('hInstApp', ctypes.c_void_p), ('lpIDList', ctypes.c_void_p),
-                            ('lpClass', ctypes.c_wchar_p), ('hkeyClass', ctypes.c_void_p),
-                            ('dwHotKey', ctypes.c_ulong), ('hIcon', ctypes.c_void_p),
-                            ('hProcess', ctypes.c_void_p),
-                        ]
-                    info = ShellExecuteInfo()
-                    info.cbSize = ctypes.sizeof(info)
-                    info.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
-                    info.lpVerb = 'runas'
-                    info.lpFile = 'powershell.exe'
-                    info.lpParameters = subprocess.list2cmdline(
-                        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)])
-                    info.lpDirectory = str(ROOT)
-                    info.nShow = 1  # Show the console so its explanations are readable.
-                    shell = ctypes.windll.shell32
-                    shell.ShellExecuteExW.argtypes = [ctypes.POINTER(ShellExecuteInfo)]
-                    shell.ShellExecuteExW.restype = ctypes.c_int
-                    if not shell.ShellExecuteExW(ctypes.byref(info)):
-                        error = ctypes.get_last_error()
-                        if error == 1223:
-                            raise ValueError('已取消管理员授权；未做任何修改')
-                        raise ctypes.WinError(error)
-                    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-                    kernel.GetProcessId.argtypes = [ctypes.c_void_p]
-                    kernel.GetProcessId.restype = ctypes.c_ulong
-                    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-                    kernel.CloseHandle.restype = ctypes.c_int
-                    try:
-                        pid = kernel.GetProcessId(info.hProcess)
-                    finally:
-                        kernel.CloseHandle(info.hProcess)
-                    if not pid:
-                        raise ValueError('管理员脚本未成功启动')
+                    pid = launch_admin('powershell.exe',
+                                       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)])
                     return self.respond(200, {'ok': True, 'pid': pid,
                         'message': '已请求管理员运行设备掉线防护脚本，请在弹窗中点“是”，并按脚本窗口说明操作。'})
                 except (ValueError, OSError) as exc:

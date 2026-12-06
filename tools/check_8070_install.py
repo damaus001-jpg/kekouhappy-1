@@ -22,7 +22,8 @@ def check_host_backend(output, version):
         listener.bind(('127.0.0.1', 0)); port=listener.getsockname()[1]
     folder=output.parent/'isolated-host-dashboard';folder.mkdir(parents=True,exist_ok=True)
     process=subprocess.Popen([str(ROOT/'runtime/python.exe'),'-c',
-        'import controller; controller.discover=lambda:[]; import dashboard; dashboard.main()',
+        'import controller, apple_usb_hosts; controller.discover=lambda:[]; '
+        'apple_usb_hosts.apple_usb_interfaces=lambda config:[]; import dashboard; dashboard.main()',
         '--port',str(port),'--device-map',str(folder/'devices.json')],cwd=ROOT/'iphone_batch',
         stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,creationflags=0x08000000)
     try:
@@ -42,8 +43,19 @@ def check_host_backend(output, version):
         except urllib.error.HTTPError as error:
             if error.code!=403:raise
         with opener.open(base+'/api/state',timeout=5) as response:data=json.load(response)
-        if data['devices'] or 'id="new-sms-task"' not in page or 'v'+version not in page:
+        if data['devices'] or 'id="new-sms-task"' not in page or f'>v{version}</span>' not in page:
             raise RuntimeError('Zero-device host workspace content mismatch')
+        if any(f'id="usb-host-{control}"' not in page for control in ('isolate', 'restore', 'refresh')):
+            raise RuntimeError('Apple USB host controls are missing from the installed workbench')
+        with opener.open(base+'/api/apple-usb-hosts',timeout=5) as response:hosts=json.load(response)
+        if hosts['interfaces'] != 0 or hosts['unconfirmed'] or hosts['hosts']:
+            raise RuntimeError('Apple USB host fixture must contain zero interfaces and hosts')
+        for action in ('isolate', 'restore'):
+            request=urllib.request.Request(base+'/api/apple-usb-hosts/'+action,method='POST')
+            try:
+                with unsigned.open(request,timeout=5):raise RuntimeError('Unsigned Apple USB host change accepted')
+            except urllib.error.HTTPError as error:
+                if error.code!=403:raise
     finally:
         if process.poll() is None:process.terminate()
         process.wait(timeout=10)
@@ -68,7 +80,8 @@ def check_host_backend(output, version):
     return {'ok':True,'unsigned_status':403,'signed_status':200,'version':'v'+version,
             'new_sms_entry':True,'devices':0,'phone_connections_tested':False,
             'client':'pikachu-host','signed_control_status':state['state'],
-            'unsigned_start_stop_denied':True,'direct_dashboard_denied':True}
+            'unsigned_start_stop_denied':True,'direct_dashboard_denied':True,
+            'apple_usb_host_controls':True,'unsigned_apple_usb_host_changes_denied':True}
 
 ROOT=Path(__file__).resolve().parents[1]
 

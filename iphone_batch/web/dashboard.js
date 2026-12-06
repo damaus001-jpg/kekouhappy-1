@@ -534,6 +534,56 @@ usbStabilityButton?.addEventListener('click',async()=>{
  }catch(error){notice('请求失败：'+error.message);}
  finally{usbStabilityRunning=false;usbStabilityButton.disabled=false;}
 });
+const usbHostStatus=document.getElementById('usb-host-status');
+const usbHostIsolate=document.getElementById('usb-host-isolate');
+const usbHostRestore=document.getElementById('usb-host-restore');
+const usbHostRefresh=document.getElementById('usb-host-refresh');
+let usbHostConfiguration=null;
+let usbHostBusy=false;
+function syncUsbHostActions(){
+ usbHostIsolate.hidden=usbHostConfiguration==='isolated';
+ usbHostRestore.hidden=!['isolated','incomplete'].includes(usbHostConfiguration);
+ usbHostIsolate.disabled=usbHostBusy||!['default','incomplete'].includes(usbHostConfiguration);
+ usbHostRestore.disabled=usbHostBusy;
+ usbHostRefresh.disabled=usbHostBusy||devicePreview;
+}
+async function refreshUsbHosts(){
+ if(usbHostBusy||devicePreview)return;
+ usbHostBusy=true;
+ syncUsbHostActions();
+ usbHostStatus.textContent='正在读取苹果 USB 驱动宿主…';
+ try{
+  const {configuration,interfaces,unconfirmed,hosts}=await deviceRequest('/api/apple-usb-hosts',{});
+  usbHostConfiguration=configuration;
+  const setting={default:'配置为默认共享',isolated:'已保存单台单宿主配置',incomplete:'上次设置未完成，可重新启用或恢复默认共享',external:'检测到其他程序的 UMDF 配置，请先核对系统设置'}[configuration];
+  const live=interfaces?`当前 ${interfaces} 个苹果 USB 接口，${hosts.length} 个宿主`:'当前未检测到苹果 USB 驱动接口';
+  const distribution=hosts.map(host=>`${host.devices.slice().sort().join('、')||`${host.interfaces} 个接口`} → PID ${host.pid}`).join('；');
+  const pending=configuration==='isolated'&&hosts.some(host=>host.interfaces>1)?'。当前仍有共享宿主，配置需重启 Windows 生效':'';
+  usbHostStatus.textContent=`${setting}。${live}${unconfirmed?`，${unconfirmed} 个接口尚未确认宿主`:''}${pending}${distribution?`。${distribution}`:''}。`;
+ }catch(error){
+  usbHostConfiguration=null;
+  usbHostStatus.textContent=error.message;
+ }finally{usbHostBusy=false;syncUsbHostActions();}
+}
+async function changeUsbHosts(mode){
+ if(usbHostBusy||devicePreview)return;
+ usbHostBusy=true;
+ syncUsbHostActions();
+ usbHostStatus.textContent='等待 Windows 管理员授权…';
+ try{
+  const result=await deviceRequest('/api/apple-usb-hosts/'+mode,{method:'POST'},120000);
+  usbHostStatus.textContent=result.message;
+ }catch(error){usbHostStatus.textContent=error.message;}
+ finally{usbHostBusy=false;syncUsbHostActions();}
+}
+if(usbHostStatus&&usbHostIsolate&&usbHostRestore&&usbHostRefresh){
+ syncUsbHostActions();
+ const deviceSetup=usbHostStatus.closest?.('details');
+ deviceSetup?.addEventListener('toggle',()=>{if(deviceSetup.open)void refreshUsbHosts();});
+ usbHostRefresh.addEventListener('click',refreshUsbHosts);
+ usbHostIsolate.addEventListener('click',()=>changeUsbHosts('isolate'));
+ usbHostRestore.addEventListener('click',()=>changeUsbHosts('restore'));
+}
 let previewSelection=null;
 const previewDevices=Array.from({length:20},(_,i)=>({
  udid:'preview-device-'+(i+1),number:String(i+1).padStart(2,'0'),name:'iPhone '+(i+1),
