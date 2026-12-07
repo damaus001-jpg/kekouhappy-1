@@ -608,7 +608,7 @@ async def send_task_unit(service, args, record_path):
     text = validate_send_text(record.get('text'))
     if not re.fullmatch(r'\+[1-9][0-9]{6,14}', str(number or '')):
         raise ValueError('短信任务号码无效')
-    phone = NativeConversation(); phone.base = args.base
+    phone = NativeConversation(sms_campaign=True); phone.base = args.base
 
     # Follow the same normalized page-opening route as a click on the local
     # follow-up number list. A brand-new recipient has no history to read yet,

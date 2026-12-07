@@ -12,8 +12,8 @@ function build(preview=true) {
  function element(tag) {
   return {children: [], listeners: {}, style: {}, attrs: {}, dataset:{}, value: '', textContent: '',
    contentWindow:tag==='iframe'?{messages:[],postMessage(message,origin){this.messages.push({message,origin});}}:undefined,
-   remove(){if(this.parentElement){const parent=this.parentElement;parent.children=parent.children.filter(x=>x!==this);this.parentElement=null;}},querySelector(){return null;},classList: {toggle() {},contains(){return false;}}, setAttribute(k,v) {this.attrs[k]=v;},
-   append(...xs) {for(const x of xs){x.remove();x.parentElement=this;this.children.push(x);}}, replaceChildren() {for(const x of this.children)x.parentElement=null;this.children=[];},
+   remove(){if(this.parentElement){const parent=this.parentElement;parent.children=parent.children.filter(x=>x!==this);this.parentElement=null;}},querySelector(selector){return selector==='.new-sms-file-button'?element():null;},querySelectorAll(){return [];},classList: {add(){},toggle() {},contains(){return false;}}, setAttribute(k,v) {this.attrs[k]=v;},
+   append(...xs) {for(const x of xs){if(typeof x==='string')continue;x.remove();x.parentElement=this;this.children.push(x);}}, replaceChildren() {for(const x of this.children)x.parentElement=null;this.children=[];},after(){},
    addEventListener(k,f) {this.listeners[k]=f;}, showModal() {this.open=true;},
    close() {this.open=false;}, focus() {}, contains(t) {return t===this;},
    getBoundingClientRect() {return {width:160,height:130,left:20,bottom:80};}};
@@ -22,15 +22,27 @@ function build(preview=true) {
  const context = {document: {
   getElementById(id) {assert(nodes.has(id),'Missing HTML element '+id);return nodes.get(id);},
   querySelector() {return element();}, querySelectorAll(){return [];}, createElement: element, body: element(), addEventListener() {}
- }, window: {innerWidth:1000,innerHeight:800,addEventListener(name,listener) {(windowListeners[name]??=[]).push(listener);}},
+ }, window: {innerWidth:1000,innerHeight:800,getSelection(){return null;},addEventListener(name,listener) {(windowListeners[name]??=[]).push(listener);}},
  location: {hash:preview?'#preview-devices':'',origin:'http://127.0.0.1:8070'},setTimeout(){},clearTimeout(){},setInterval(){},AbortController,navigator:{},
  fetch(url,options){
   requests.push({url,body:options?.body?JSON.parse(options.body):null});
   if(url==='/api/select')return Promise.resolve({ok:true,json:async()=>({selected:'setup-phone',active:null})});
   if(url==='/api/developer-mode/reveal')return Promise.resolve({ok:true,json:async()=>({message:'已请求显示入口'})});
+  if(url.startsWith('/api/number-history?'))return Promise.resolve({ok:true,json:async()=>({
+   number:'(555) 010-0001',digits:'15550100001',query:'5550100001',
+   conversations:[{device:'phone-a',phone_number:'+15550100001',contact:'+1 (555) 010-0001',
+    snapshots:2,last_captured:'2026-11-17T18:05:00',message_count:2,truncated:false,messages:[
+     {side:'outgoing',text:'Hello',time:'18:00',date:'2026-11-17',kind:'text',
+      bubble_status:{delivery:'delivered',sending_method:'sms'}},
+     {side:'incoming',text:'Reply',time:'18:04',date:'2026-11-17',kind:'text'}]}],
+   sends:[{source:'task',status:'sent_verified',device:'phone-a',number:'+15550100001',
+    text:'Hello',sent_at:'2026-11-17T18:01:00',task_name:'测试任务',error:null}],
+   send_summary:{total:1,sent:1,failed:0,uncertain:0,other:0},
+   scanned_files:2,matched_files:2,truncated:false})});
   return new Promise(()=>{});
  },
  localStorage: {getItem(k) {return stored.get(k)||null;},setItem(k,v) {stored.set(k,v);}},
+ sessionStorage:{getItem(){return null;},setItem(){},removeItem(){}},
  ResizeObserver:class {observe(){} disconnect(){}},requestAnimationFrame(){return 1;},cancelAnimationFrame(){},console};
  vm.createContext(context);
  vm.runInContext(fs.readFileSync(path.join(__dirname,'web/workspace.js'),'utf8'),context);
@@ -39,6 +51,16 @@ function build(preview=true) {
  const find=number=>nodes.get('device-list').children.find(tile=>tile.children[0].children[1].textContent.endsWith(' '+number));
  const menu=number=>find(number).listeners.contextmenu({preventDefault() {},clientX:20,clientY:20});
  return {nodes,context,entries,find,menu,requests,emit(event){for(const fn of windowListeners.message||[])fn(event);}};
+}
+
+if(process.argv.includes('--number-history')){
+ testNumberHistory().catch(error=>{console.error(error);process.exitCode=1;});
+ return;
+}
+
+if(process.argv.includes('--sms-handover')){
+ testSmsHandover();
+ return;
 }
 
 let app=build();
@@ -183,7 +205,66 @@ console.log('Device UI passed: available viewers first in both sorts, stable lab
  console.log('Warm viewer lifecycle passed: 20 devices, reuse across selection, control pause and disconnect cleanup');
 }
 
+async function testNumberHistory(){
+ const history=build(false);
+ vm.runInContext(`loadWorkspace=()=>{};
+  render([{udid:'phone-a',name:'iPhone',port:8080,ready:true}],'phone-a','phone-a');
+ `,history.context);
+ history.nodes.get('number-history-input').value='5550100001';
+ history.nodes.get('number-history-form').listeners.submit({preventDefault(){}});
+ await new Promise(resolve=>setImmediate(resolve));
+ const flatten=node=>[node.textContent||'',...(node.children||[]).map(flatten)].join(' ');
+ const threads=history.nodes.get('number-history-threads');
+ const sends=history.nodes.get('number-history-sends');
+ assert.equal(history.nodes.get('number-history-results').hidden,false);
+ assert.equal(threads.children.length,1);
+ assert.equal(sends.hidden,false);
+ const text=flatten(threads)+' '+flatten(sends);
+ assert.match(text,/Hello/);
+ assert.match(text,/Reply/);
+ assert.match(text,/已确认发送/);
+ console.log('Number history UI passed: query result, bubbles, and send record');
+}
+
+function testSmsHandover(){
+ const handover=build(false);
+ vm.runInContext(`loadWorkspace=()=>{};
+  const taskPhone={udid:'task-phone',name:'iPhone',port:8080,ready:true,sms_task_active:true,
+   sms_task_id:'test-task',sms_task_busy:true};
+  const otherPhone={udid:'other-phone',name:'iPhone',port:8081,ready:true};
+  render([taskPhone,otherPhone],'task-phone','task-phone');
+ `,handover.context);
+ const cover=vm.runInContext('smsTakeoverCover',handover.context);
+ const resume=vm.runInContext('smsResumeLocal',handover.context);
+ const taskFrame=vm.runInContext("cards.get('task-phone').frame",handover.context);
+ assert.equal(cover.hidden,false);
+ assert.equal(taskFrame.inert,true);
+ assert.equal(handover.nodes.get('phone-home').disabled,true);
+ cover.listeners.click();
+ assert.equal(handover.nodes.get('sms-takeover-dialog').open,true);
+ assert(!handover.requests.some(request=>request.url.endsWith('/pause')));
+ handover.nodes.get('sms-takeover-cancel').listeners.click();
+ assert.equal(handover.nodes.get('sms-takeover-dialog').open,false);
+ vm.runInContext("taskPhone.sms_paused=true;render(latest,active);",handover.context);
+ assert.equal(cover.disabled,true);
+ assert.match(cover.children[0].textContent,/完成当前一条/);
+ assert.equal(resume.hidden,true);
+ vm.runInContext("taskPhone.sms_task_busy=false;render(latest,'other-phone','other-phone');",handover.context);
+ assert.equal(cover.hidden,true);
+ assert.equal(resume.hidden,true);
+ vm.runInContext("render(latest,'task-phone','task-phone');",handover.context);
+ assert.equal(taskFrame.inert,false);
+ assert.equal(resume.hidden,false);
+ assert.equal(resume.disabled,false);
+ assert.equal(handover.nodes.get('phone-home').disabled,false);
+ vm.runInContext("taskPhone.sms_paused=false;render(latest,active);",handover.context);
+ assert.equal(cover.hidden,false);
+ assert.equal(resume.hidden,true);
+ console.log('SMS handover UI passed: live view lock, confirmation, drain, switch away, and resume');
+}
+
 (async()=>{
+ testSmsHandover();
  const recovery=build(false);
  vm.runInContext("loadWorkspace=()=>{};render([{udid:'one',name:'iPhone',port:8080,ready:true}],'one','one');refresh=async()=>{};",recovery.context);
  const card=vm.runInContext("cards.get('one')",recovery.context);

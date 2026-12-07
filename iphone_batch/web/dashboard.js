@@ -177,6 +177,66 @@ class GlobalMonitor {
 
 
 const cards=new Map();let active=null;let busy=false;let latest=[];let controlPaused=false;
+const smsHandoverRequests=new Map();
+const smsTakeoverDialog=document.getElementById('sms-takeover-dialog');
+const smsTakeoverCover=document.createElement('button');
+const smsTakeoverLabel=document.createElement('span');
+const smsResumeLocal=document.createElement('button');
+smsTakeoverCover.type=smsResumeLocal.type='button';
+smsTakeoverCover.className='sms-takeover-cover';
+smsResumeLocal.id='sms-resume-local';
+smsResumeLocal.textContent='本机继续自动发送';
+smsTakeoverCover.hidden=smsResumeLocal.hidden=true;
+smsTakeoverCover.append(smsTakeoverLabel);
+document.getElementById('selected').append(smsTakeoverCover,smsResumeLocal);
+let smsTakeoverTarget=null;
+
+function smsInputBlocked(device){
+ return !!device&&(smsHandoverRequests.has(device.udid)||device.sms_task_busy||device.sms_resuming||
+  (device.sms_task_active&&!device.sms_paused));
+}
+
+function syncSmsHandover(device){
+ const request=device&&smsHandoverRequests.get(device.udid);
+ const blocked=smsInputBlocked(device);
+ const canControl=!!device?.ready&&!device.readonly&&device.enabled!==false&&controlOwner===device.udid;
+ smsTakeoverCover.hidden=devicePreview||!device?.ready||!blocked;
+ smsTakeoverCover.disabled=!canControl||!!request||device?.sms_resuming===true||
+  (device?.sms_paused===true&&device.sms_task_busy===true);
+ smsTakeoverLabel.textContent=request==='resume'||device?.sms_resuming?'正在核对短信列表…':
+  request==='pause'?'正在请求接管…':device?.sms_paused&&device.sms_task_busy?'正在完成当前一条…':'自动发送中 · 点击接管';
+ smsResumeLocal.hidden=devicePreview||!device?.sms_paused||blocked;
+ smsResumeLocal.disabled=blocked||!canControl||busy||workspaceBusy||!!phonePastePending;
+ if(smsTakeoverDialog.open&&smsTakeoverTarget?.udid!==device?.udid)smsTakeoverDialog.close();
+}
+
+async function changeSmsHandover(device,action){
+ if(!device?.sms_task_id||smsHandoverRequests.has(device.udid))return;
+ smsHandoverRequests.set(device.udid,action);
+ render(latest,active);
+ try{
+  await deviceRequest('/api/sms-tasks/'+device.sms_task_id+'/'+action,{method:'POST',
+   headers:{'Content-Type':'application/json'},body:JSON.stringify({device:device.udid})},145000);
+  await refresh();
+ }catch(error){notice(error.message);}
+ finally{smsHandoverRequests.delete(device.udid);render(latest,active);void refresh();}
+}
+
+smsTakeoverCover.addEventListener('click',()=>{
+ const device=latest.find(row=>row.udid===active);
+ if(smsTakeoverCover.disabled||!device?.sms_task_id)return;
+ smsTakeoverTarget=device;
+ smsTakeoverDialog.showModal();
+});
+document.getElementById('sms-takeover-cancel').addEventListener('click',()=>smsTakeoverDialog.close());
+document.getElementById('sms-takeover-confirm').addEventListener('click',()=>{
+ const device=latest.find(row=>row.udid===active&&row.sms_task_id===smsTakeoverTarget?.sms_task_id);
+ smsTakeoverDialog.close();
+ if(device&&device.udid===smsTakeoverTarget?.udid&&!device.sms_paused)void changeSmsHandover(device,'pause');
+});
+smsResumeLocal.addEventListener('click',()=>{
+ if(!smsResumeLocal.disabled)void changeSmsHandover(latest.find(row=>row.udid===active),'resume');
+});
 const phoneScaleInput=document.createElement('input'),phoneScaleValue=document.createElement('output');
 phoneScaleInput.type='range';phoneScaleInput.id='phone-screen-size';phoneScaleInput.min='50';phoneScaleInput.max='130';phoneScaleInput.step='5';
 let phoneScreenScale=100;try{const saved=Number(localStorage.getItem('phone-screen-size'));if(saved>=50&&saved<=130)phoneScreenScale=saved;}catch{}
@@ -702,14 +762,8 @@ for(const [id,key] of [['device-context-pending-im','pending_im'],['device-conte
 }
 document.getElementById('device-context-pause-send').addEventListener('click',async()=>{
  const target=deviceMenuTarget;closeDeviceMenu();if(!target)return;
- const device=target.device,pausing=!(device.sms_paused===true);
- const label=deviceLabel(device,target.index).number;
- notice('设备 '+label+' 正在'+(pausing?'暂停':'继续')+'自动发送…');
- try{
-  await deviceRequest('/api/sms-tasks/active/device-'+(pausing?'pause':'resume'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({device:device.udid})});
-  notice('设备 '+label+' 已'+(pausing?'暂停':'继续')+'自动发送');
-  await refresh();
- }catch(error){notice('设备 '+label+' 操作未完成：'+error.message);}
+ const device=latest.find(row=>row.udid===target.device.udid);
+ if(device)await changeSmsHandover(device,device.sms_paused?'resume':'pause');
 });
 followupControl.addEventListener('change',()=>{
  const context=contactFollowupContext();
@@ -1012,10 +1066,11 @@ function render(rows,selected,controller=controlOwner){
  if(screenshotDialog.open&&(!rows.some(d=>d.udid===selected&&d.ready)||screenshotDialog.dataset.device!==selected)){
   screenshotDialog.close();clearPhoneScreenshot();
  }
- controlPaused=false;
+ const selectedDevice=rows.find(device=>device.udid===selected);
+ controlPaused=smsInputBlocked(selectedDevice);
+ syncSmsHandover(selectedDevice);
  syncScreenshotActions();
  if(phoneHomeButton)phoneHomeButton.disabled=!(controlOwner===selected&&rows.some(row=>row.udid===selected&&row.ready))||busy||workspaceBusy||controlPaused||devicePreview;
- const selectedDevice=rows.find(device=>device.udid===selected);
  if(devicePreview)loadPreviewContacts(selectedDevice);else{loadWorkspace(selected);syncWorkspaceControls();}
  syncContactFollowup();
  document.getElementById('device-count').textContent=rows.length+' 台';
@@ -1099,6 +1154,7 @@ function render(rows,selected,controller=controlOwner){
   card.node.hidden=!on;
   const foreground=on;
   const controllable=foreground&&controlOwner===d.udid&&!d.readonly&&d.enabled!==false&&!controlPaused&&!busy;
+  if(card.frame)card.frame.inert=foreground&&controlPaused;
   if(card.lastActive!==controllable||card.lastVisible!==foreground||card.lastWorking!==workspaceBusy||card.lastControlReady!==card.controlReady){sendFocus(card,controllable,foreground);card.lastActive=controllable;card.lastVisible=foreground;card.lastWorking=workspaceBusy;card.lastControlReady=card.controlReady;}
  }
  const empty=document.getElementById('empty');if(empty)empty.style.display=selected?'none':'';
@@ -1143,7 +1199,8 @@ async function refreshCpuUsage(){
  catch{showCpuUsage(null);}
  finally{cpuRefreshing=false;}
 }
-async function refresh(){if(devicePreview){showCpuUsage(null);render(previewDevices,previewSelection);return;}const revision=selectionRevision;try{const j=await deviceRequest('/api/state',{cache:'no-store'},8000);const serviceError=document.getElementById('device-service-error');if(serviceError){serviceError.textContent=j.device_discovery_error||'';serviceError.hidden=!j.device_discovery_error;}if(!busy&&revision===selectionRevision)render(j.devices,j.selected??j.active,j.active);}catch(e){notice('管理页面连接中断');}}
+let stateRequest=0,stateApplied=0;
+async function refresh(){if(devicePreview){showCpuUsage(null);render(previewDevices,previewSelection);return;}const revision=selectionRevision,request=++stateRequest;try{const j=await deviceRequest('/api/state',{cache:'no-store'},8000);if(busy||revision!==selectionRevision||request<stateApplied)return;stateApplied=request;const serviceError=document.getElementById('device-service-error');if(serviceError){serviceError.textContent=j.device_discovery_error||'';serviceError.hidden=!j.device_discovery_error;}render(j.devices,j.selected??j.active,j.active);}catch(e){if(request>=stateApplied)notice('管理页面连接中断');}}
 refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(refresh,2000);setInterval(refreshCpuUsage,3000);}
 
 // New-message tasks: browser storage restores unfinished form input; submission
@@ -1287,12 +1344,183 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
  const taskListDialog=document.getElementById('sms-task-list-dialog');
  const expandedTasks=new Set(),taskDetails=new Map();
  let listTimer=0,listFetching=false;
+ const numberHistoryForm=document.getElementById('number-history-form');
+ const numberHistoryInput=document.getElementById('number-history-input');
+ const numberHistorySubmit=document.getElementById('number-history-submit');
+ const numberHistoryResults=document.getElementById('number-history-results');
+ const numberHistoryNumber=document.getElementById('number-history-number');
+ const numberHistoryCount=document.getElementById('number-history-count');
+ const numberHistoryStatus=document.getElementById('number-history-status');
+ const numberHistorySends=document.getElementById('number-history-sends');
+ const numberHistoryThreads=document.getElementById('number-history-threads');
+ const numberHistoryEmpty=document.getElementById('number-history-empty');
+ const numberHistoryNote=document.getElementById('number-history-note');
+ const sendStatusLabels={sent_verified:'已确认发送',failed:'失败',uncertain:'结果不明',skipped:'已跳过',
+  queued:'未发送',cancelled:'已取消',sending:'发送中',sent:'已发送'};
+ let numberHistoryRevision=0,numberHistoryBusy=false;
+ function historyElement(tag,className,text){
+  const node=document.createElement(tag);
+  if(className)node.className=className;
+  if(text!==undefined&&text!==null)node.textContent=text;
+  return node;
+ }
+ function historyStamp(value){
+  const text=String(value||'').trim();
+  const match=text.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
+  return match?`${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}`:text;
+ }
+ function historyMessageTime(message){
+  const value=String(message?.time||'').trim();
+  if(!value)return '时间未知';
+  const iso=value.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if(iso)return `${iso[4]}:${iso[5]} UTC`;
+  const clock=value.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]m)?$/i);
+  if(clock){
+   let hour=Number(clock[1]);
+   if(clock[3])hour=hour%12+(clock[3].toLowerCase()==='pm'?12:0);
+   return String(hour).padStart(2,'0')+':'+clock[2];
+  }
+  return value;
+ }
+ function setTaskListView(show){
+  const wrap=taskListDialog.querySelector('.sms-task-table-wrap');
+  const empty=document.getElementById('sms-task-list-empty');
+  if(wrap)wrap.hidden=!show;
+  if(!show&&empty)empty.hidden=true;
+  numberHistoryResults.hidden=show;
+  if(show)numberHistoryStatus.textContent='';
+ }
+ function renderNumberHistorySends(sends,summary){
+  numberHistorySends.replaceChildren();
+  const heading=historyElement('div','number-history-section-title',
+   `发送记录：已确认 ${summary.sent||0} · 失败 ${summary.failed||0} · 结果不明 ${summary.uncertain||0} · 共 ${summary.total||0} 条`);
+  numberHistorySends.append(heading);
+  if(!sends.length){
+   numberHistorySends.append(historyElement('p','new-sms-hint muted','没有找到该号码的任务或手动发送记录。'));
+  }else{
+   const list=historyElement('div','number-history-send-list');
+   for(const row of sends.slice(0,30)){
+    const item=historyElement('div','number-history-send');
+    const status=String(row.status||'');
+    const badge=historyElement('span','number-history-send-status'+(status==='failed'?' failed':status==='uncertain'?' uncertain':status==='sent_verified'?' sent':''),
+     sendStatusLabels[status]||status||'状态未知');
+    const whoLabel=deviceName(row.device||'');
+    const who=whoLabel?(whoLabel.startsWith('设备 ')?whoLabel:'设备 '+whoLabel):'';
+    const source=row.source==='manual'?'手动回复':(row.task_name||'任务发送');
+    const meta=historyElement('span','number-history-send-meta',
+     [historyStamp(row.sent_at)||historyStamp(row.created_at)||'时间未知',who,source].filter(Boolean).join(' · '));
+    const head=historyElement('div','number-history-send-head');
+    head.append(badge,meta);
+    item.append(head);
+    if(row.text)item.append(historyElement('div','number-history-send-text',row.text));
+    if(row.error)item.append(historyElement('div','number-history-send-error',row.error));
+    list.append(item);
+   }
+   numberHistorySends.append(list);
+   if(sends.length>30)numberHistorySends.append(historyElement('p','new-sms-hint muted',`仅显示最近 30 条，共 ${sends.length} 条。`));
+  }
+  numberHistorySends.hidden=false;
+ }
+ function renderNumberHistoryThreads(conversations){
+  numberHistoryThreads.replaceChildren();
+  for(const group of conversations){
+   const section=historyElement('section','number-history-thread');
+   const heading=historyElement('div','number-history-thread-head');
+   const deviceLabelText=deviceName(group.device||'');
+   const title=historyElement('strong','number-history-thread-title',
+    deviceLabelText.startsWith('设备 ')?deviceLabelText:'设备 '+deviceLabelText);
+   const contact=String(group.contact||'').trim();
+   const phone=String(group.phone_number||'').trim();
+   if(contact&&contact.replace(/\D/g,'')!==phone.replace(/\D/g,''))title.textContent+=' · '+contact;
+   const meta=historyElement('span','muted',
+    `${group.message_count||0} 条气泡 · ${group.snapshots||0} 份已保存记录 · 最近保存 ${historyStamp(group.last_captured)||'时间未知'}`);
+   heading.append(title,meta);
+   section.append(heading);
+   const list=historyElement('div','number-history-messages');
+   let previousDate='';
+   for(const message of group.messages||[]){
+    const dateLabel=typeof readingDateLabel==='function'?readingDateLabel(message):(message.date||'');
+    const dateText=(dateLabel||message.date||'日期未知').replace(/\s+\d{1,2}:\d{2}$/,'')||'日期未知';
+    if(dateText!==previousDate){
+     list.append(historyElement('div','message-date',dateText));
+     previousDate=dateText;
+    }
+    const outgoing=message.side==='outgoing';
+    const node=historyElement('div','message '+(outgoing?'outgoing':message.side==='incoming'?'incoming':'unknown'));
+    const side=outgoing?'我方':message.side==='incoming'?'对方':'待核对';
+    node.append(historyElement('div','message-meta',`${side} · ${historyMessageTime(message)}`));
+    const bubble=historyElement('div','bubble');
+    const body=message.text||(message.kind==='attachment'?'[附件消息]':message.decode_error?'[正文解析未完成]':'[无文字内容]');
+    bubble.append(historyElement('div','original',body));
+    node.append(bubble);
+    const statusText=typeof readingBubbleStatus==='function'?readingBubbleStatus(message):'';
+    if(statusText)node.append(historyElement('div','message-status'+(message.bubble_status?.delivery==='not_delivered'?' failed':''),statusText));
+    list.append(node);
+   }
+   section.append(list);
+   numberHistoryThreads.append(section);
+  }
+ }
+ async function runNumberHistoryQuery(){
+  const raw=String(numberHistoryInput.value||'').trim();
+  if(raw.replace(/\D/g,'').length<7){
+   setTaskListView(false);
+   numberHistoryNumber.textContent=raw||'—';numberHistoryCount.textContent='';
+   numberHistoryStatus.textContent='请输入至少 7 位号码';
+   numberHistorySends.hidden=true;numberHistorySends.replaceChildren();
+   numberHistoryThreads.replaceChildren();numberHistoryEmpty.hidden=true;numberHistoryNote.hidden=true;
+   numberHistoryInput.focus();return;
+  }
+  if(numberHistoryBusy)return;
+  numberHistoryBusy=true;numberHistorySubmit.disabled=true;numberHistorySubmit.textContent='查询中…';
+  const revision=++numberHistoryRevision;
+  setTaskListView(false);
+  numberHistoryNumber.textContent=raw;numberHistoryCount.textContent='';numberHistoryStatus.textContent='正在读取已上墙记录…';
+  numberHistorySends.hidden=true;numberHistorySends.replaceChildren();
+  numberHistoryThreads.replaceChildren();numberHistoryEmpty.hidden=true;
+  numberHistoryEmpty.textContent='没有找到该号码已上墙的气泡。';numberHistoryNote.hidden=true;
+  try{
+   const data=await deviceRequest('/api/number-history?number='+encodeURIComponent(raw),{cache:'no-store'},20000);
+   if(revision!==numberHistoryRevision)return;
+   numberHistoryNumber.textContent=data.number||raw;
+   const total=(data.conversations||[]).reduce((count,item)=>count+(item.message_count||0),0);
+   numberHistoryCount.textContent=` · 已上墙 ${total} 条气泡 · ${(data.conversations||[]).length} 个设备会话 · 发送记录 ${data.send_summary?.total||0} 条`;
+   numberHistoryStatus.textContent='';
+   renderNumberHistorySends(data.sends||[],data.send_summary||{});
+   renderNumberHistoryThreads(data.conversations||[]);
+   numberHistoryEmpty.hidden=total>0;
+   numberHistoryEmpty.textContent=(data.send_summary?.total||0)>0
+    ?'没有找到该号码已上墙的气泡；上方发送记录显示它有过发送。'
+    :'没有找到该号码已上墙的气泡。';
+   numberHistoryNote.hidden=false;
+   numberHistoryNote.textContent=`只读取电脑已保存的上墙记录，不读取手机；合并 ${data.matched_files||0} 份上墙保存记录并去重。`;
+  }catch(error){
+   if(revision!==numberHistoryRevision)return;
+   numberHistoryStatus.textContent='查询失败：'+error.message;
+   numberHistoryEmpty.hidden=false;
+   numberHistoryEmpty.textContent='查询失败：'+error.message;
+  }finally{
+   if(revision===numberHistoryRevision){numberHistoryBusy=false;numberHistorySubmit.disabled=false;numberHistorySubmit.textContent='查询';}
+  }
+ }
+ numberHistoryForm.addEventListener('submit',event=>{event.preventDefault();void runNumberHistoryQuery();});
+ document.getElementById('number-history-back').addEventListener('click',()=>{
+  numberHistoryRevision++;numberHistoryBusy=false;
+  numberHistorySubmit.disabled=false;numberHistorySubmit.textContent='查询';
+  setTaskListView(true);void refreshTaskList();
+ });
  document.getElementById('sms-task-list-open').addEventListener('click',async()=>{
+  setTaskListView(true);
   taskListDialog.showModal();await refreshTaskList();
-  clearInterval(listTimer);listTimer=setInterval(()=>{if(taskListDialog.open)void refreshTaskList();},3000);
+  clearInterval(listTimer);listTimer=setInterval(()=>{if(taskListDialog.open&&numberHistoryResults.hidden)void refreshTaskList();},3000);
  });
  document.getElementById('sms-task-list-close').addEventListener('click',()=>taskListDialog.close());
- taskListDialog.addEventListener('close',()=>{clearInterval(listTimer);listTimer=0;expandedTasks.clear();taskDetails.clear();});
+ taskListDialog.addEventListener('close',()=>{
+  clearInterval(listTimer);listTimer=0;expandedTasks.clear();taskDetails.clear();
+  numberHistoryRevision++;numberHistoryBusy=false;
+  numberHistorySubmit.disabled=false;numberHistorySubmit.textContent='查询';
+  setTaskListView(true);
+ });
  function downloadNumbers(filename,numbers){
   if(!numbers.length){notice('没有可导出的号码');return;}
   const text='\ufeff'+numbers.join('\r\n')+'\r\n';

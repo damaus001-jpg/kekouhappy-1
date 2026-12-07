@@ -53,6 +53,58 @@ class SmsTaskRunnerTests(unittest.TestCase):
         self.assertEqual([row[2] for row in sorted(self.deliveries, key=lambda row: row[1])],
                          ["First", "Second", "First"])
 
+    def test_takeover_waits_for_in_flight_and_failed_resume_preserves_pause(self):
+        began = threading.Event()
+        finish = threading.Event()
+        handover_ready = threading.Event()
+
+        def deliver(*args):
+            began.set()
+            if not finish.wait(5):
+                raise RuntimeError('Test delivery did not complete')
+            return self.deliver(*args)
+
+        def publish(blocked):
+            if not blocked:
+                handover_ready.set()
+
+        self.runner = SmsTaskRunner(self.temp.name, lambda: self.devices, deliver,
+                                    self.stopping, publish_input_blocks=publish)
+        task = self.runner.create(self.body(concurrency=1, devices={'phone-a': {'min': 1, 'max': 1}}))
+        identifier = task['id']
+        thread = threading.Thread(target=self.runner.run, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(began.wait(4))
+            handover_ready.clear()
+            self.runner.pause_device(identifier, 'phone-a')
+            state = self.runner.active_device_status()['phone-a']
+            self.assertTrue(state['paused'])
+            self.assertTrue(state['busy'])
+            self.assertIn('phone-a', self.runner.input_blocks)
+            with self.assertRaises(ValueError):
+                self.runner.resume_device(identifier, 'phone-a')
+            finish.set()
+            self.assertTrue(handover_ready.wait(4))
+            self.assertFalse(self.runner.active_device_status()['phone-a']['busy'])
+
+            def draft_is_open():
+                self.assertIn('phone-a', self.runner.input_blocks)
+                raise ValueError('Draft is open')
+
+            with self.assertRaisesRegex(ValueError, 'Draft is open'):
+                self.runner.resume_device(identifier, 'phone-a', draft_is_open)
+            self.assertTrue(self.runner.active_device_status()['phone-a']['paused'])
+            self.assertNotIn('phone-a', self.runner.input_blocks)
+            self.assertEqual(len(self.deliveries), 1)
+            self.runner.resume_device(identifier, 'phone-a', lambda: None)
+            self.assertFalse(self.runner.active_device_status()['phone-a']['paused'])
+            self.assertIn('phone-a', self.runner.input_blocks)
+        finally:
+            finish.set()
+            self.stopping.set()
+            thread.join(5)
+
     def test_scheduled_task_is_persisted_without_sending_early(self):
         from datetime import datetime, timedelta, timezone
         future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()

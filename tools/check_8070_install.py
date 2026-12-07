@@ -45,6 +45,12 @@ def check_host_backend(output, version):
         with opener.open(base+'/api/state',timeout=5) as response:data=json.load(response)
         if data['devices'] or 'id="new-sms-task"' not in page or f'>v{version}</span>' not in page:
             raise RuntimeError('Zero-device host workspace content mismatch')
+        if any(f'id="{control}"' not in page for control in ('number-history-form', 'sms-takeover-dialog')):
+            raise RuntimeError('Number history or SMS handover controls are missing from the installed workbench')
+        with opener.open(base+'/api/number-history?number=2025550101',timeout=5) as response:
+            history=json.load(response)
+        if history['conversations'] or history['sends']:
+            raise RuntimeError('Number history fixture must contain no messages or sends')
         if any(f'id="usb-host-{control}"' not in page for control in ('isolate', 'restore', 'refresh')):
             raise RuntimeError('Apple USB host controls are missing from the installed workbench')
         with opener.open(base+'/api/apple-usb-hosts',timeout=5) as response:hosts=json.load(response)
@@ -81,6 +87,7 @@ def check_host_backend(output, version):
             'new_sms_entry':True,'devices':0,'phone_connections_tested':False,
             'client':'pikachu-host','signed_control_status':state['state'],
             'unsigned_start_stop_denied':True,'direct_dashboard_denied':True,
+            'number_history_entry':True,'sms_handover_entry':True,
             'apple_usb_host_controls':True,'unsigned_apple_usb_host_changes_denied':True}
 
 ROOT=Path(__file__).resolve().parents[1]

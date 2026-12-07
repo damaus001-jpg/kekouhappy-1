@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch, AsyncMock, Mock
 from types import SimpleNamespace
 import viewer_patch
-from workspace_access import HEADER, signed_header
+from workspace_access import HEADER, SMS_CAMPAIGN_HEADER, signed_header
 from pymobiledevice3.remote.core_device import screen_stream
 
 viewer_patch.install()
@@ -33,13 +33,16 @@ class ViewerHTTPFixture(unittest.IsolatedAsyncioTestCase):
         await self.server.wait_closed()
         self.mock.stop()
 
-    async def request(self, method='GET', body=None, origin=None, path='/host-clipboard', length=None, token=None, authorized=True):
+    async def request(self, method='GET', body=None, origin=None, path='/host-clipboard', length=None, token=None, authorized=True, campaign_scope=None):
         payload = b'' if body is None else json.dumps(body).encode()
         reader, writer = await asyncio.open_connection('127.0.0.1', self.port)
         headers = (f'{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n'
                    f'Content-Type: application/json\r\nContent-Length: {len(payload) if length is None else length}\r\n')
         if token: headers += f'X-Control-Token: {token}\r\n'
         if authorized: headers += f'{HEADER}: {signed_header(method, f"http://127.0.0.1:{self.port}{path}")}\r\n'
+        if campaign_scope is not None:
+            signature = signed_header(method, f'http://127.0.0.1:{self.port}{path}', scope=campaign_scope)
+            headers += f'{SMS_CAMPAIGN_HEADER}: {signature}\r\n'
         if origin: headers += f'Origin: {origin}\r\n'
         writer.write(headers.encode()+b'\r\n'+payload)
         await writer.drain()
@@ -51,6 +54,22 @@ class ViewerHTTPFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class ClipboardHTTPTests(ViewerHTTPFixture):
+    async def test_sms_ownership_rejects_manual_inputs_and_allows_scoped_campaign_input(self):
+        self.instance._batch_active = True
+        self.instance._ensure_hid = AsyncMock()
+        self.instance._uhs = SimpleNamespace(send_keyboard=AsyncMock())
+        self.instance._kb_service_id = 1
+        with patch('viewer_patch.sms_owns_input', return_value=True):
+            for path, body in (('/manual-key', {'usages': [4]}), ('/manual-home', {}),
+                               ('/manual-touch', {}), ('/manual-paste', {})):
+                code, _ = await self.request('POST', body, path=path, campaign_scope='')
+                self.assertEqual(code, 409, path)
+            self.instance._uhs.send_keyboard.assert_not_awaited()
+            code, _ = await self.request('POST', {'usages': [4]}, path='/manual-key',
+                                         campaign_scope='sms-campaign:')
+            self.assertEqual(code, 200)
+            self.instance._uhs.send_keyboard.assert_awaited_once_with(1, [4])
+
     async def test_device_screenshot_is_signed_and_independent_of_video(self):
         image = b'\x89PNG\r\n\x1a\nphone screenshot'
         with patch('viewer_patch.capture_device_screenshot', new_callable=AsyncMock, return_value=image) as capture:

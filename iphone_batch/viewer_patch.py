@@ -9,7 +9,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
-from workspace_access import AccessVerifier, HEADER
+from workspace_access import AccessVerifier, HEADER, SMS_CAMPAIGN_HEADER
 from input_health import check_input, clear_input, record_input, ensure_input_services
 from video_idle import ensure_idle_monitor, stream_until_disconnect, touch_media, wake_media
 from touch_diagnostics import enabled as touch_trace_enabled, trace_for, record as trace_record, input_metadata
@@ -52,6 +52,13 @@ def policy_allows_input(instance):
     if not identifier:return True
     from device_policy import input_allowed
     return input_allowed(identifier,Path(__file__).resolve().parent/'.device-data'/'workspace'/'device-policy.json')
+
+
+def sms_owns_input(instance):
+    from device_policy import sms_input_blocked
+    identifier = getattr(instance, '_batch_udid', None) or os.environ.get('PYMOBILEDEVICE3_UDID')
+    path = Path(__file__).resolve().parent / '.device-data' / 'workspace' / 'sms-input-blocks.json'
+    return bool(identifier and sms_input_blocked(identifier, path))
 
 
 def cached_codec_payload(instance):
@@ -219,7 +226,7 @@ def install():
                 if active(instance):
                     await asyncio.wait_for(wake_media(instance), 12)
                 async with input_lock(instance):
-                    if not active(instance):
+                    if not active(instance) or sms_owns_input(instance):
                         return 403, b'device is read-only'
                     if generation != getattr(instance, '_batch_input_generation', 0):
                         return 409, b'input connection changed; repeat manually'
@@ -302,6 +309,16 @@ def install():
         if not access.verify(parts[0], self._http_port, parts[1], headers.get(HEADER.lower())):
             return await reply(writer, 403, {'error': '请从授权客户端打开短信工作台'})
         input_paths = ('/manual-touch', '/manual-home', '/manual-screenshot', '/manual-key', '/manual-paste', '/manual-composer-focus')
+        campaign_paths = ('/manual-touch', '/manual-home', '/manual-key', '/manual-paste',
+                          '/manual-composer-focus', '/clipboard')
+        campaign_auth = headers.get(SMS_CAMPAIGN_HEADER.lower())
+        campaign = bool(campaign_auth and parts[0] == 'POST' and path in campaign_paths
+                        and access.verify(parts[0], self._http_port, 'sms-campaign:' + parts[1], campaign_auth))
+        def input_available():
+            return active(self) and (campaign or not sms_owns_input(self))
+        input_changes = campaign_paths + ('/touch', '/key', '/button', '/host-clipboard', '/clipboard/image')
+        if parts[0] == 'POST' and path in input_changes and not (campaign or not sms_owns_input(self)):
+            return await reply(writer, 409, {'error': '此设备正在自动发送，请先接管'})
         if parts[0] == 'POST' and path in input_paths:
             request_id = uuid.uuid4().hex[:16]
             writer._touch_trace_context = (self, request_id, time.monotonic(), path)
@@ -451,7 +468,7 @@ def install():
                 trace_record(self, 'input-wait-lock', request_id=request_id, locked=input_lock(self).locked())
                 async with input_lock(self):
                     trace_record(self, 'input-lock-acquired', request_id=request_id)
-                    if not active(self):
+                    if not input_available():
                         return await reply(writer, 403, {'error': 'device is read-only'})
                     if generation != getattr(self, '_batch_input_generation', 0):
                         return await reply(writer, 409, {'error': '控制连接已重建，请重新操作'})
@@ -464,7 +481,7 @@ def install():
                         if path == '/manual-paste':
                             try:
                                 for keys in ([], [227], [227, 25], [227]):
-                                    if not active(self) or generation != getattr(self, '_batch_input_generation', 0):
+                                    if not input_available() or generation != getattr(self, '_batch_input_generation', 0):
                                         return 409, b'input connection changed'
                                     code, message = await originals['_handle_key'](
                                         self, json.dumps({'usages': keys}).encode())
@@ -480,7 +497,7 @@ def install():
                             phone = NativeConversation()
                             phone.base = f'http://127.0.0.1:{self._http_port}'
                             point = await asyncio.to_thread(input_point, phone, fresh=True)
-                            if not active(self) or generation != getattr(self, '_batch_input_generation', 0):
+                            if not input_available() or generation != getattr(self, '_batch_input_generation', 0):
                                 return 409, b'input connection changed'
                             coords = {key: round(point[key] * 65535) for key in ('x', 'y')}
                             try:
@@ -495,7 +512,7 @@ def install():
                             # Keep the entire chord under the input lock; never replay it.
                             try:
                                 for keys in ([], [227, 225], [227, 225, 32]):
-                                    if not active(self) or generation != getattr(self, '_batch_input_generation', 0):
+                                    if not input_available() or generation != getattr(self, '_batch_input_generation', 0):
                                         return 409, b'input connection changed'
                                     code, message = await originals['_handle_key'](
                                         self, json.dumps({'usages': keys}).encode())
@@ -596,6 +613,11 @@ def install():
             if restricted and not active(self):
                 return await reply(writer, 403, {'error': 'device is read-only'})
             if not special:
+                if parts[0] == 'POST' and path in ('/clipboard', '/clipboard/image'):
+                    async with input_lock(self):
+                        if not input_available():
+                            return await reply(writer, 409, {'error': '此设备正在自动发送，请先接管'})
+                        return await delegate(ReplayReader(prefix, reader))
                 return await delegate(ReplayReader(prefix, reader))
             if path == '/device-clipboard-info':
                 if parts[0] != 'GET':
@@ -646,7 +668,7 @@ def install():
             if not isinstance(text, str) or '\x00' in text:
                 return await reply(writer, 400, {'error': 'valid text required'})
             async with input_lock(self):
-                if not active(self):
+                if not input_available():
                     return await reply(writer, 403, {'error': 'device is read-only'})
                 await asyncio.to_thread(windows_clipboard, text, write=True)
             return await reply(writer, 200, {'ok': True})

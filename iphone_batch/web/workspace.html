@@ -4,7 +4,7 @@
 <body>
 <section id="global-monitor" class="global-monitor" aria-label="设备列表">
  <header class="monitor-header"><div><h1>设备列表 <span id="monitor-count" class="muted">正在连接…</span><span id="monitor-notice" class="monitor-notice" role="status" aria-live="polite">选择设备开始操作</span></h1></div><div class="monitor-actions"><span class="runtime-status">
-  <span class="app-version">v0.1.60</span>
+  <span class="app-version">v0.1.61</span>
   <span id="cpu-usage" class="cpu-usage" data-level="unknown" title="正在获取整台电脑的 CPU 使用率" aria-label="CPU 使用率暂不可用"><span aria-hidden="true">CPU</span><span class="cpu-bar" aria-hidden="true"><span id="cpu-bar-fill" class="cpu-bar-fill"></span></span><span id="cpu-percent" class="cpu-percent" aria-hidden="true">--%</span></span></span><button id="monitor-layout" type="button" class="secondary" aria-pressed="false">单排显示</button><label class="monitor-size-control" for="monitor-size">画面大小 <input id="monitor-size" type="range" min="50" max="480" step="1" value="160"><output id="monitor-size-value" for="monitor-size">160 px</output></label><label>排序 <select id="monitor-sort"><option value="number">编号从小到大</option><option value="followup">待跟进优先</option><option value="unread">新消息提示数优先</option></select></label><button id="monitor-refresh" type="button" class="secondary">刷新设备</button></div></header>
 
  <div id="device-service-error" role="alert" hidden style="padding:12px 16px;color:#ffb8b8;white-space:pre-wrap"></div>
@@ -39,7 +39,28 @@
   </section>
  </section>
 </main>
- <dialog id="sms-task-list-dialog" class="new-sms-dialog sms-task-list-dialog" aria-labelledby="sms-task-list-title"><div class="new-sms-dialog-header"><h2 id="sms-task-list-title">所有短信任务</h2><button id="sms-task-list-close" type="button" class="secondary">关闭</button></div><div class="sms-task-table-wrap"><table class="sms-task-table"><thead><tr><th>日期</th><th>状态/任务</th><th>已发送数</th><th>回复数</th><th>未发送</th><th>回复率</th><th>操作</th></tr></thead><tbody id="sms-task-list-body"></tbody></table></div><p id="sms-task-list-empty" class="new-sms-hint muted" hidden>暂无短信任务。</p></dialog>
+ <dialog id="sms-task-list-dialog" class="new-sms-dialog sms-task-list-dialog" aria-labelledby="sms-task-list-title">
+  <div class="new-sms-dialog-header">
+   <h2 id="sms-task-list-title">所有短信任务</h2>
+   <form id="number-history-form" class="number-history-form" role="search">
+    <input id="number-history-input" type="tel" inputmode="tel" autocomplete="off" placeholder="输入号码，查询已上墙气泡" aria-label="输入号码查询已上墙气泡">
+    <button id="number-history-submit" type="submit">查询</button>
+   </form>
+   <button id="sms-task-list-close" type="button" class="secondary">关闭</button>
+  </div>
+  <div id="number-history-results" class="number-history-results" hidden>
+   <div class="number-history-summary">
+    <div class="number-history-title"><strong id="number-history-number">—</strong><span id="number-history-count" class="muted"></span><span id="number-history-status" class="muted" role="status" aria-live="polite"></span></div>
+    <button id="number-history-back" type="button" class="secondary">返回任务列表</button>
+   </div>
+   <div id="number-history-sends" class="number-history-sends" hidden></div>
+   <div id="number-history-threads" class="number-history-threads"></div>
+   <p id="number-history-empty" class="new-sms-hint muted" hidden>没有找到该号码已上墙的气泡。</p>
+   <p id="number-history-note" class="new-sms-hint muted" hidden></p>
+  </div>
+  <div class="sms-task-table-wrap"><table class="sms-task-table"><thead><tr><th>日期</th><th>状态/任务</th><th>已发送数</th><th>回复数</th><th>未发送</th><th>回复率</th><th>操作</th></tr></thead><tbody id="sms-task-list-body"></tbody></table></div>
+  <p id="sms-task-list-empty" class="new-sms-hint muted" hidden>暂无短信任务。</p>
+ </dialog>
  <dialog id="new-sms-dialog" class="new-sms-dialog" aria-labelledby="new-sms-title">
  <form id="new-sms-form">
   <div class="new-sms-heading"><div><h2 id="new-sms-title">新建短信</h2><p class="muted">共用一份号码池，每台手机独立间隔，号码不重复分配。</p></div><button id="new-sms-close" type="button" class="secondary" aria-label="关闭新建短信">关闭</button></div>
@@ -88,6 +109,14 @@
   <div id="daily-stats-tooltip" class="daily-stats-tooltip" hidden></div>
  </div>
  <div id="daily-stats-legend" class="daily-stats-legend"></div>
+</dialog>
+<dialog id="sms-takeover-dialog" class="device-label-dialog" aria-labelledby="sms-takeover-title">
+ <h3 id="sms-takeover-title">临时接管回复</h3>
+ <p>这台手机有自动发送任务。要暂停自动发送，临时接管回复吗？</p>
+ <div class="sms-takeover-actions">
+  <button id="sms-takeover-cancel" type="button" class="secondary">取消</button>
+  <button id="sms-takeover-confirm" type="button">接管</button>
+ </div>
 </dialog>
 <script src="/contact_profile.js"></script><script src="/workspace.js"></script><script src="/dashboard.js"></script><script src="/foreground.js"></script></body></html>
 

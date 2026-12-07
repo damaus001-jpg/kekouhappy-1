@@ -439,7 +439,7 @@ else {
   context:()=>{
    const device=latest.find(row=>row.udid===active),rect=phoneViewport.getBoundingClientRect();
    return {device:active,allowed:!!(active&&workspaceDevice===active&&!devicePreview&&!document.hidden&&
-    controlOwner===active&&device?.ready&&device.enabled!==false&&!device.readonly&&rect.bottom>0&&rect.top<window.innerHeight),
+    controlOwner===active&&!controlPaused&&device?.ready&&device.enabled!==false&&!device.readonly&&rect.bottom>0&&rect.top<window.innerHeight),
     busy:busy||workspaceBusy||!!phonePastePending||!!draftEl.value.trim()||!!generatedDraft||refreshingDevices,
     inputBusy:busy||workspaceBusy||!!phonePastePending||refreshingDevices};
   },apply:applyForeground,

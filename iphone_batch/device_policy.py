@@ -1,6 +1,7 @@
 """Local allowlist for workspace device connections; no external project dependency."""
 import json
 import re
+import time
 import uuid
 from pathlib import Path
 
@@ -78,3 +79,29 @@ def input_allowed(udid, path):
         return (enabled is None or udid in enabled) and udid not in load_readonly(path)
     except (OSError,ValueError,TypeError,AttributeError):
         return False
+
+
+def save_sms_input_blocks(path, devices):
+    temp = path.with_suffix('.tmp')
+    try:
+        temp.write_text(json.dumps(sorted(devices)), encoding='utf-8')
+        for retry in range(4):
+            try:
+                temp.replace(path)
+                return
+            except PermissionError:
+                if retry == 3:
+                    raise
+                time.sleep(.01)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def sms_input_blocked(udid, path):
+    try:
+        blocked = json.loads(path.read_text(encoding='utf-8'))
+        return not isinstance(blocked, list) or udid in blocked
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True

@@ -11,6 +11,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 HEADER = 'X-Pikachu-Workspace-Auth'
+SMS_CAMPAIGN_HEADER = 'X-Pikachu-Sms-Campaign'
 _key = None
 _key_lock = threading.Lock()
 
@@ -41,14 +42,14 @@ def load_key():
 def payload(method, port, target, timestamp, nonce):
     return f'v1\n{method.upper()}\n{port}\n{target}\n{timestamp}\n{nonce}'.encode('utf-8')
 
-def signed_header(method, url, *, key=None, timestamp=None, nonce=None):
+def signed_header(method, url, *, key=None, timestamp=None, nonce=None, scope=''):
     parsed = urlsplit(url)
     if parsed.scheme != 'http' or parsed.hostname != '127.0.0.1' or parsed.username or parsed.password:
         raise ValueError('Only loopback workspace requests may be signed')
     timestamp = str(int(time.time()) if timestamp is None else timestamp)
     nonce = nonce or secrets.token_hex(16)
     target = (parsed.path or '/') + ('?' + parsed.query if parsed.query else '')
-    digest = hmac.new(key if key is not None else load_key(), payload(method, parsed.port or 80, target, timestamp, nonce), hashlib.sha256).hexdigest()
+    digest = hmac.new(key if key is not None else load_key(), payload(method, parsed.port or 80, scope + target, timestamp, nonce), hashlib.sha256).hexdigest()
     return f'v1:{timestamp}:{nonce}:{digest}'
 
 class AccessVerifier:

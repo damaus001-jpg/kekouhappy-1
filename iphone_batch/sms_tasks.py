@@ -122,7 +122,8 @@ def _validate_schedule(body):
 
 
 class SmsTaskRunner:
-    def __init__(self, root, device_lookup, deliver, stopping, *, max_workers=20, device_activity=None):
+    def __init__(self, root, device_lookup, deliver, stopping, *, max_workers=20, device_activity=None,
+                 publish_input_blocks=None):
         self.root = Path(root) / "workspace" / "sms-tasks"
         self.root.mkdir(parents=True, exist_ok=True)
         self.device_lookup = device_lookup
@@ -135,8 +136,13 @@ class SmsTaskRunner:
         self.jobs = {}
         self.active_id = None
         self.halt = threading.Event()
+        self.in_flight = set()
+        self.resuming = set()
+        self.publish_input_blocks = publish_input_blocks or (lambda devices: None)
+        self.input_blocks = None
         self._reply_cache = (0.0, set())
         self._load()
+        self._publish_input_blocks()
 
     def _path(self, identifier):
         if not isinstance(identifier, str) or not TASK_ID.fullmatch(identifier):
@@ -458,6 +464,7 @@ class SmsTaskRunner:
             self._save(job)
             if self.active_id == identifier:
                 self.halt.set()
+            self._publish_input_blocks()
             return self._public(job)
 
     def pause(self, identifier):
@@ -478,6 +485,7 @@ class SmsTaskRunner:
             self._save(job)
             if self.active_id == identifier:
                 self.halt.set()
+            self._publish_input_blocks()
             return self._public(job)
 
     def _job_device(self, identifier, udid):
@@ -494,18 +502,42 @@ class SmsTaskRunner:
             paused = set(job.get("paused_devices") or ())
             if udid not in paused:
                 job["paused_devices"] = sorted(paused | {udid})
-                self._save(job)
+                try:
+                    self._save(job)
+                except OSError:
+                    job['paused_devices'] = sorted(paused)
+                    raise
+                self._publish_input_blocks()
             return self._public(job)
 
-    def resume_device(self, identifier, udid):
+    def resume_device(self, identifier, udid, verify=None):
         with self.lock:
             job = self._job_device(identifier, udid)
-            paused = set(job.get("paused_devices") or ())
-            if udid in paused:
-                paused.discard(udid)
-                job["paused_devices"] = sorted(paused)
-                self._save(job)
-            return self._public(job)
+            if udid not in job.get("paused_devices", ()):
+                return self._public(job)
+            if udid in self.in_flight or udid in self.resuming:
+                raise ValueError('此设备正在完成交接，请稍候')
+            self.resuming.add(udid)
+        try:
+            with self.lock:
+                self._publish_input_blocks()
+            if verify is not None:
+                verify()
+            with self.lock:
+                job = self._job_device(identifier, udid)
+                if job.get('status') in TERMINAL or udid in job.get('cancelled_devices', ()):
+                    raise ValueError('该设备的发送任务已结束')
+                job['paused_devices'] = sorted(set(job.get('paused_devices', ())) - {udid})
+                try:
+                    self._save(job)
+                except OSError:
+                    job['paused_devices'] = sorted(set(job['paused_devices']) | {udid})
+                    raise
+                return self._public(job)
+        finally:
+            with self.lock:
+                self.resuming.discard(udid)
+                self._publish_input_blocks()
 
     def cancel_device(self, identifier, udid):
         with self.lock:
@@ -519,16 +551,58 @@ class SmsTaskRunner:
                         item["status"] = "cancelled"
                         item["error"] = "已取消此设备的剩余号码"
             self._save(job)
+            self._publish_input_blocks()
             return self._public(job)
 
+    def _pending_devices(self, job):
+        return ({item['device'] for item in job['items'] if item['status'] in ('queued', 'sending')}
+                - set(job.get('cancelled_devices', ())))
+
+    def _paused_devices(self):
+        devices = set()
+        for job in self.jobs.values():
+            paused = set(job.get('paused_devices', ()))
+            if paused and job['status'] not in TERMINAL:
+                devices |= paused & self._pending_devices(job)
+        return devices
+
+    def _publish_input_blocks(self):
+        automatic = set()
+        for job in self.jobs.values():
+            if self._owns_send_queue(job):
+                automatic |= self._pending_devices(job)
+        blocked = (automatic - self._paused_devices()) | self.in_flight | self.resuming
+        if self.input_blocks != blocked:
+            self.publish_input_blocks(blocked)
+            self.input_blocks = blocked
+
+    def _owns_send_queue(self, job):
+        return (job['status'] == 'waiting_for_device'
+                or (job['id'] == self.active_id and job['status'] == 'running'
+                    and not job.get('cancel_requested')))
+
     def active_device_status(self):
-        """Return {udid: paused} for the currently running task's devices."""
+        """Return the task and handover state for each affected phone."""
         with self.lock:
-            job = self.jobs.get(self.active_id) if self.active_id else None
-            if not job or job.get("status") not in ("running", "waiting_for_device"):
-                return {}
-            paused = set(job.get("paused_devices") or ())
-            return {row["udid"]: row["udid"] in paused for row in job.get("devices", [])}
+            states = {}
+            for job in self.jobs.values():
+                if job['status'] in TERMINAL:
+                    continue
+                paused = set(job.get('paused_devices', ()))
+                active = self._owns_send_queue(job)
+                running = job['id'] == self.active_id
+                if not (active or paused or running):
+                    continue
+                pending = self._pending_devices(job)
+                for row in job['devices']:
+                    udid = row['udid']
+                    busy = running and udid in self.in_flight
+                    old = states.get(udid, {})
+                    if busy or (udid in pending and (active or udid in paused)
+                                and not old.get('busy') and (udid in paused or not old)):
+                        states[udid] = {'id': job['id'], 'paused': udid in paused,
+                                        'busy': busy, 'resuming': udid in self.resuming}
+            return states
 
     def active_identifier(self):
         with self.lock:
@@ -573,7 +647,7 @@ class SmsTaskRunner:
                     raise ValueError("任务中存在不能自动继续的号码")
                 item.update(status="queued", phase="waiting_slot", error=None)
             job.update(status="queued", due_at=time.time(), retry_at=0,
-                       paused=False, paused_devices=[], cancel_requested=False,
+                       paused=False, cancel_requested=False,
                        navigation_failed=False, error=None)
             self._save(job)
             self.jobs[identifier] = job
@@ -629,23 +703,27 @@ class SmsTaskRunner:
 
     def run(self):
         while not self.stopping.wait(.5):
-            with self.lock:
-                if self.active_id is not None:
-                    continue
-                due = next((job for job in sorted(self.jobs.values(), key=lambda row: row.get("created_at", ""))
-                            if job.get("status") in ("queued", "scheduled", "waiting_for_device") and
-                            job.get("due_at", 0) <= time.time() and job.get("retry_at", 0) <= time.time()), None)
-                if due is None:
-                    continue
-                self.active_id = due["id"]
-                self.halt.clear()
-                due["status"] = "running"
-                self._save(due)
+            due = None
             try:
+                with self.lock:
+                    if self.active_id is not None:
+                        continue
+                    due = next((job for job in sorted(self.jobs.values(), key=lambda row: row.get("created_at", ""))
+                                if job.get("status") in ("queued", "scheduled", "waiting_for_device") and
+                                job.get("due_at", 0) <= time.time() and job.get("retry_at", 0) <= time.time()), None)
+                    if due is None:
+                        continue
+                    self.active_id = due["id"]
+                    self.halt.clear()
+                    due["status"] = "running"
+                    self._save(due)
+                    self._publish_input_blocks()
                 self._run_job(due["id"])
             finally:
-                with self.lock:
-                    self.active_id = None
+                if due is not None:
+                    with self.lock:
+                        self.active_id = None
+                        self._publish_input_blocks()
 
     def _get(self, identifier):
         with self.lock:
@@ -679,8 +757,9 @@ class SmsTaskRunner:
             job = self._get(identifier)
             if job.get("cancel_requested") or device in job.get("cancelled_devices", ()):
                 return False
-            if device not in job.get("paused_devices", ()):
-                return True
+            with self.lock:
+                if device not in self._paused_devices():
+                    return True
             self.halt.wait(.5)
 
     def _run_device(self, identifier, device):
@@ -800,17 +879,20 @@ class SmsTaskRunner:
                     continue
                 break
             self._update_item(identifier, index, phase='waiting_slot')
-            while not self.slots.acquire(timeout=.2):
-                if self.stopping.is_set() or self.halt.is_set():
-                    return
+            while True:
                 if not self._await_device(identifier, device):
                     return
-            if self.stopping.is_set() or self.halt.is_set():
+                if not self.slots.acquire(timeout=.2):
+                    continue
+                with self.lock:
+                    job = self.jobs[identifier]
+                    if (not self.stopping.is_set() and not self.halt.is_set()
+                            and not job.get('cancel_requested')
+                            and device not in job.get('cancelled_devices', ())
+                            and device not in self._paused_devices()):
+                        self.in_flight.add(device)
+                        break
                 self.slots.release()
-                return
-            if not self._await_device(identifier, device):
-                self.slots.release()
-                return
             try:
                 self.device_activity(device, True)
                 if schedule:
@@ -887,7 +969,12 @@ class SmsTaskRunner:
                 try:
                     self.device_activity(device, False)
                 finally:
-                    self.slots.release()
+                    try:
+                        with self.lock:
+                            self.in_flight.discard(device)
+                            self._publish_input_blocks()
+                    finally:
+                        self.slots.release()
 
     def _run_job(self, identifier):
         job = self._get(identifier)

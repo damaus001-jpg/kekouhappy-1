@@ -371,7 +371,8 @@ function syncWorkspaceControls(){
  if(typeof sendFocus==='function')for(const card of cards.values()){
   if(card.lastWorking!==workspaceBusy){sendFocus(card,card.lastActive===true);card.lastWorking=workspaceBusy;}
  }
- const selected=!!workspaceDevice&&(typeof controlOwner==='undefined'||controlOwner===workspaceDevice), available=!!currentConversation&&!currentConversation.ui_reading;
+ const selected=!!workspaceDevice&&(typeof controlOwner==='undefined'||controlOwner===workspaceDevice)&&
+  !(typeof controlPaused!=='undefined'&&controlPaused), available=!!currentConversation&&!currentConversation.ui_reading;
  for(const id of ['capture-current','sync-full-history','refresh-messages'])document.getElementById(id).disabled=workspaceBusy||!selected;
  if(typeof syncContactProfileControls==='function')syncContactProfileControls();
  const sendButton=document.getElementById('send-reply');
@@ -440,6 +441,7 @@ function replyInputAvailable(){
 }
 function replyControlAvailable(){
  if(!workspaceDevice){notice('请先选择手机，再发送回复。');return false;}
+ if(typeof controlPaused!=='undefined'&&controlPaused){notice('此设备正在自动发送或交接，请先接管。');return false;}
  if(typeof controlOwner!=='undefined'&&controlOwner!==workspaceDevice){notice('当前手机尚未取得控制权，请点选该手机，恢复投屏控制后再发送。');return false;}
  if(!replyInputAvailable()){notice('当前手机控制连接不可用，请刷新设备列表，恢复后再发送。');return false;}
  return true;

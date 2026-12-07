@@ -217,8 +217,11 @@ def main():
     parser.add_argument('--device-map',default=str(ROOT/'.device-data'/'workspace'/'device-map.json'))
     args=parser.parse_args()
     access=AccessVerifier()
-    from device_policy import load_enabled, load_transport, load_readonly, save_access, connection_allowed, require_connection
+    from device_policy import (load_enabled, load_transport, load_readonly, save_access,
+                               connection_allowed, require_connection, save_sms_input_blocks,
+                               sms_input_blocked)
     policy_path=ROOT/'.device-data'/'workspace'/'device-policy.json'
+    sms_input_path=policy_path.with_name('sms-input-blocks.json')
     enabled=load_enabled(policy_path)
     readonly=load_readonly(policy_path)
     load_transport(policy_path)
@@ -622,14 +625,6 @@ def main():
         queued=lambda device:startup_queue.pending(device['udid']))
 
     from sms_tasks import SmsTaskRunner, SmsTaskWait
-    sms_task_busy=set()
-    sms_task_busy_lock=threading.Lock()
-    def sms_device_busy(udid):
-        with sms_task_busy_lock:return udid in sms_task_busy
-    def set_sms_device_busy(udid,busy):
-        with sms_task_busy_lock:
-            if busy:sms_task_busy.add(udid)
-            else:sms_task_busy.discard(udid)
     def sms_task_devices():
         return {row['udid']: row for row in devices}
     def deliver_sms_task_unit(udid, job, item, unit_path):
@@ -639,10 +634,43 @@ def main():
             raise SmsTaskWait('等待所选手机画面与操控恢复')
         with workspace_service.device_lock(udid):
             with manager.notification_lease(udid):
+                manager.transport(target, True)
                 return workspace_service.send_campaign_unit(
                     udid,f"http://127.0.0.1:{target['port']}",unit_path)
     sms_task_runner=SmsTaskRunner(ROOT/'.device-data',sms_task_devices,
-                                  deliver_sms_task_unit,stopping,device_activity=set_sms_device_busy)
+                                  deliver_sms_task_unit,stopping,
+                                  publish_input_blocks=lambda blocked: save_sms_input_blocks(sms_input_path, blocked))
+
+    def resume_sms_device(identifier, udid):
+        target = next((row for row in devices if row['udid'] == udid), None)
+        if target is None:
+            raise ValueError('任务设备已不存在')
+        require_control(target)
+
+        def verify():
+            lock = workspace_service.device_lock(udid)
+            if not lock.acquire(blocking=False):
+                raise ValueError('手机正在处理其他操作，设备仍保持暂停，请稍后重试')
+            try:
+                if reconnects.pending(udid) or udid in trust_pending or not viewer_ready(target):
+                    raise ValueError('请等手机重新上线，再继续自动发送')
+                try:
+                    with manager.lock:
+                        if manager.active == udid:
+                            manager.transport(target, True)
+                    page = workspace_service.native(udid, 'page', f"http://127.0.0.1:{target['port']}")
+                except Exception as exc:
+                    raise ValueError('未能确认短信列表，设备仍保持暂停，请检查手机后重试') from exc
+                if page.get('page_type') != 'message_list' or not page.get('compose_available'):
+                    raise ValueError('请先处理草稿并手动返回短信列表，再继续自动发送')
+            finally:
+                lock.release()
+
+        return sms_task_runner.resume_device(identifier, udid, verify)
+
+    def require_manual_input(udid):
+        if sms_input_blocked(udid, sms_input_path):
+            raise ValueError('此设备正在自动发送或交接，请先接管')
     device_marks=DeviceMarks(ROOT/'.device-data')
 
     cpu_usage = CpuUsage()
@@ -650,6 +678,7 @@ def main():
     foreground_reader = ForegroundReader(workspace_service, lambda udid:
         manager.active == udid and manager.selected == udid
         and any(d['udid'] == udid and control_allowed(d) for d in devices)
+        and not sms_input_blocked(udid, sms_input_path)
         and not reconnects.pending(udid))
 
     class Handler(BaseHTTPRequestHandler):
@@ -728,6 +757,15 @@ def main():
                     return self.respond(200,workspace_service.contact_profile(device,query.get('conversation',[''])[0]))
                 except (ValueError,KeyError,OSError,TypeError):
                     return self.respond(400,{'error':'联系人资料读取失败，请刷新记录后重试'})
+            if parsed.path == '/api/number-history':
+                number = parse_qs(parsed.query).get('number', [''])[0]
+                try:
+                    from number_history import lookup
+                    return self.respond(200, lookup(ROOT / '.device-data', number))
+                except ValueError as exc:
+                    return self.respond(400, {'error': str(exc)})
+                except (OSError, TypeError):
+                    return self.respond(503, {'error': '号码查询暂不可用，请稍后重试'})
             if parsed.path == '/api/messages':
                 device = parse_qs(parsed.query).get('device', [''])[0]
                 if device not in {d['udid'] for d in devices}:
@@ -739,8 +777,9 @@ def main():
             rows=[]
             current_devices=list(devices)
             readiness=[viewer_ready_cached(device) for device in current_devices]
-            sms_pause_map=sms_task_runner.active_device_status()
+            sms_states=sms_task_runner.active_device_status()
             for device,ready in zip(current_devices,readiness):
+                sms = sms_states.get(device['udid'], {})
                 try:notifications=notification_monitor.snapshot(device['udid']) if notification_monitor is not None else {'state':'disabled','items':[],'card_count':0,'enabled':False}
                 except KeyError:notifications={'state':'waiting','items':[],'card_count':0,'enabled':False}
                 if ready:
@@ -750,9 +789,11 @@ def main():
                 rows.append({**device,'ready':ready and not reconnects.pending(device['udid']),'active':manager.active==device['udid'],
                              'enabled':connection_allowed(device, enabled),
                              'readonly':device['udid'] in readonly,
-                             'sms_task_busy':sms_device_busy(device['udid']),
-                             'sms_task_active':device['udid'] in sms_pause_map,
-                             'sms_paused':sms_pause_map.get(device['udid'], False),
+                             'sms_task_busy':sms.get('busy', False),
+                             'sms_task_active':bool(sms),
+                             'sms_task_id':sms.get('id'),
+                             'sms_paused':sms.get('paused', False),
+                             'sms_resuming':sms.get('resuming', False),
                              **reconnects.snapshot(device['udid']),
                              **input_readiness_snapshot(device['udid']), 'trust_pending':device['udid'] in trust_pending,
                              'unread_badge':unread_badge_monitor.snapshot(device['udid']) if unread_badge_monitor is not None
@@ -812,7 +853,7 @@ def main():
                         target=next((row for row in devices if row['udid']==device),None)
                         if target is None:raise ValueError('任务设备已不存在')
                         require_control(target)
-                        return self.respond(200,sms_task_runner.resume_device(identifier,device))
+                        return self.respond(200,resume_sms_device(identifier,device))
                     return self.respond(200,sms_task_runner.pause_device(identifier,device))
                 except ValueError as exc:
                     return self.respond(400,{'error':str(exc)})
@@ -834,7 +875,7 @@ def main():
                         target=next((row for row in devices if row['udid']==device),None)
                         if target is None:raise ValueError('任务设备已不存在')
                         require_control(target)
-                        return self.respond(200,sms_task_runner.resume_device(identifier,device))
+                        return self.respond(200,resume_sms_device(identifier,device))
                     needed={item['device'] for item in task.get('items',[]) if item.get('status')=='queued'}
                     for configured in task['devices']:
                         if configured['udid'] not in needed:continue
@@ -1052,6 +1093,7 @@ def main():
                             raise ValueError('请先选中要操作的手机')
                         require_control({'udid':udid})
                         with workspace_service.device_lock(udid):
+                            require_manual_input(udid)
                             result=reveal_developer_mode(udid)
                     return self.respond(200,result)
                 except (ValueError,TypeError) as exc:
@@ -1108,6 +1150,7 @@ def main():
                         require_control(device)
                         if reconnects.pending(device['udid']):raise ValueError('该手机正在重新连接，请稍候')
                         with workspace_service.device_lock(device['udid']):
+                            require_manual_input(device['udid'])
                             result=workspace_service.dispatch(device['udid'],body,f"http://127.0.0.1:{device['port']}")
                         if body.get('action')=='notifications':
                             if notification_monitor is not None:notification_monitor.record(device['udid'],result)
