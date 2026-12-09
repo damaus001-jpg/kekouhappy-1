@@ -56,8 +56,24 @@ class NativeConversation:
                 usage,shift=ASCII_TO_HID[ch]
                 await self.keys(([0xE1] if shift else [])+[usage]);await self.keys([])
         finally:await self.keys([])
-    async def paste(self,value):
-        self.request(self.base,'/clipboard',{'text':value});await self.chord(0x19)
+    async def paste(self, value, *, progress=None):
+        step = 'clipboard'
+        if progress:
+            progress(step, {'outcome': 'started'})
+        try:
+            self.request(self.base, '/clipboard', {'text': value})
+            if progress:
+                progress(step, {'outcome': 'acknowledged'})
+            step = 'shortcut'
+            if progress:
+                progress(step, {'outcome': 'started'})
+            await self.chord(0x19)
+        except Exception as exc:
+            if progress:
+                progress(step, {'outcome': 'failed', 'error_type': type(exc).__name__})
+            raise
+        if progress:
+            progress(step, {'outcome': 'acknowledged'})
 async def page(s):return [i.caption or '' for i in await scan(s)]
 async def run(query,confirm,return_after=False,exit_recipient_search=False,send_text=None):
     if send_text is not None and (send_text!='Good night' or not confirm):raise ValueError('This demonstration only sends exact Good night after recipient confirmation')

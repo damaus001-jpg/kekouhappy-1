@@ -53,6 +53,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl,English.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; Flags: checkedonce
 #endif
 [Files]
+Source: "backend-check.ps1"; Flags: dontcopy
 Source: "assets\pikachu.ico"; DestDir: "{app}"; DestName: "workbench.ico"; Flags: ignoreversion
 Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "*.pyc,*.pyo,*.log"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Icons]
@@ -100,51 +101,27 @@ function ReadInstalledRoot(): String;
 begin
   Result := '';
   RegQueryStringValue(HKCU64, 'Software\PhoneWorkbench8070', 'InstallDir', Result);
+  if Result = '' then
+    RegQueryStringValue(HKCU64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C9E926A-5F26-4BF4-A17E-D74080701800}_is1', 'InstallLocation', Result);
   if (Result <> '') and not DirExists(Result) then
     Result := '';
 end;
 
-function PSQuote(Value: String): String;
-begin
-  StringChangeEx(Value, '''', '''''', True);
-  Result := '''' + Value + '''';
-end;
-
-function RunPowerShell(Script: String): Integer;
+function RunBackendCheck(StopRequested: Boolean): Integer;
 var
-  ScriptPath: String;
+  Parameters: String;
   ResultCode: Integer;
 begin
-  ScriptPath := ExpandConstant('{tmp}\8070-backend-check.ps1');
-  SaveStringToFile(ScriptPath, Script, False);
-  if Exec('powershell.exe',
-          '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ScriptPath + '"',
-          '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+    ExpandConstant('{tmp}\backend-check.ps1') + '" -InstallRoot "' + RemoveBackslashUnlessRoot(BackendRoot) + '"';
+  if StopRequested then
+    Parameters := Parameters + ' -StopBackend';
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+          Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Result := ResultCode
   else
     Result := -1;
-end;
-
-function BackendBaseScript(): String;
-begin
-  Result := '';
-  if BackendRoot = '' then Exit;
-  Result := '$root = ' + PSQuote(BackendRoot) + '; ' +
-            '$target = Join-Path $root ''runtime\python.exe''; ' +
-            '$procs = Get-CimInstance Win32_Process | Where-Object { ' +
-            '$_.ExecutablePath -ieq $target -or ($_.CommandLine -and $_.CommandLine -like (''*'' + $target + ''*'')) }; ';
-end;
-
-function BackendStateScript(): String;
-begin
-  { 进程检测 + 文件独占检测双保险：安装失败的直接原因就是 python.exe
-    仍被占用，仅看进程列表可能漏掉。 }
-  Result := BackendBaseScript() +
-            '$locked = $false; ' +
-            'if (Test-Path -LiteralPath $target) { try { ' +
-            '$fs = [System.IO.File]::Open($target, ''Open'', ''ReadWrite'', ''None''); $fs.Close() ' +
-            '} catch { $locked = $true } }; ' +
-            'if ($procs -or $locked) { exit 1 } else { exit 0 }';
+  Log(Format('8070 backend check (stop=%d): exit code %d', [Ord(StopRequested), Result]));
 end;
 
 function IsBackendRunning(): Boolean;
@@ -155,7 +132,7 @@ begin
   Result := False;
   if (BackendRoot = '') or not FileExists(BackendRoot + '\runtime\python.exe') then
     Exit;
-  Code := RunPowerShell(BackendStateScript());
+  Code := RunBackendCheck(False);
   if Code = 1 then
     Result := True
   else if Code <> 0 then
@@ -163,23 +140,10 @@ begin
 end;
 
 function StopBackend(): Boolean;
-var
-  Code: Integer;
-  Attempt: Integer;
 begin
   Result := False;
   if BackendRoot = '' then begin Result := True; Exit; end;
-  if not IsBackendRunning() and not BackendCheckFailed then begin Result := True; Exit; end;
-  { 共享隧道 tunneld 以管理员权限运行，普通安装器无法直接结束它；请求它
-    自己退出（与皮卡丘“彻底关闭后台”同一机制），再清理其余进程树。 }
-  Code := RunPowerShell(BackendBaseScript() +
-    'try { Invoke-WebRequest -Uri ''http://127.0.0.1:49151/shutdown'' -UseBasicParsing -TimeoutSec 2 | Out-Null } catch {}; ' +
-    'foreach ($p in $procs) { taskkill /PID $p.ProcessId /T /F | Out-Null }; exit 0');
-  if Code <> 0 then Exit;
-  for Attempt := 1 to 12 do begin
-    if not IsBackendRunning() and not BackendCheckFailed then begin Result := True; Exit; end;
-    Sleep(750);
-  end;
+  Result := RunBackendCheck(True) = 0;
 end;
 
 procedure UpdateBackendStatus();
@@ -201,8 +165,10 @@ procedure BackendStopClick(Sender: TObject);
 begin
   BackendStopButton.Enabled := False;
   BackendRetryButton.Enabled := False;
-  if StopBackend() then
-    BackendStatus.Caption := CustomMessage('BackendClosedLabel')
+  if StopBackend() then begin
+    BackendStatus.Caption := CustomMessage('BackendClosedLabel');
+    PostMessage(WizardForm.NextButton.Handle, $00F5, 0, 0);
+  end
   else
     BackendStatus.Caption := CustomMessage('BackendStopFailedLabel');
   BackendRetryButton.Enabled := True;
@@ -288,12 +254,8 @@ begin
   Result := True;
   if (BackendPage <> nil) and (CurPageID = BackendPage.ID) then begin
     if IsBackendRunning() then begin
-      if StopBackend() then
-        BackendStatus.Caption := CustomMessage('BackendClosedLabel')
-      else begin
-        BackendStatus.Caption := CustomMessage('BackendStopFailedLabel');
-        Result := False;
-      end;
+      BackendStatus.Caption := CustomMessage('BackendRunningLabel');
+      Result := False;
     end else if BackendCheckFailed then begin
       BackendStatus.Caption := CustomMessage('BackendUnknownLabel');
       Result := False;
@@ -315,10 +277,9 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  { 目标目录此时已确定；欢迎页之后用户可能又启动了后台，这里再静默关闭
-    一次，失败才用中文错误页。 }
+  { Recheck the selected directory if the backend was started during Setup. }
   BackendRoot := ExpandConstant('{app}');
-  if IsBackendRunning() and not StopBackend() then
+  if IsBackendRunning() then
     Result := CustomMessage('BackendPrepareFailed');
   if BackendCheckFailed then
     Result := CustomMessage('BackendPrepareFailed');
@@ -388,8 +349,10 @@ begin
   BrowseFace := ButtonFace(WizardForm.DirBrowseButton, False);
   { 安装器启动即检测后台；运行中则在欢迎页后显示同风格检查页。
     初始化阶段目标目录常量尚不可用，按注册表记录的已安装目录检测。 }
+  ExtractTemporaryFile('backend-check.ps1');
   BackendRoot := ReadInstalledRoot();
   BackendInitialRunning := IsBackendRunning();
+  BackendInitialRunning := BackendInitialRunning or BackendCheckFailed;
   BackendPage := CreateCustomPage(wpWelcome, CustomMessage('BackendPageCaption'),
     CustomMessage('BackendPageDescription'));
   BackendStatus := TNewStaticText.Create(BackendPage);

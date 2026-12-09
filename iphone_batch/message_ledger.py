@@ -132,6 +132,22 @@ def _same_verified_occurrence(saved, observed):
                 or (saved.get('element_id') and saved['element_id'] == observed.get('element_id')))
 
 
+def prepend_anchored_window(history, window):
+    """Extend a one-bubble AX baseline when its timed element is seen again."""
+    if len(history) != 1 or not history[0].get('element_id'):
+        return None
+    anchor = history[0]
+    positions = [i for i, row in enumerate(window)
+                 if row.get('element_id') == anchor['element_id']]
+    if len(positions) != 1 or positions[0] == 0 or positions[0] != len(window) - 1:
+        return None
+    start = positions[0]
+    if not _same_verified_occurrence(anchor, window[start]):
+        return None
+    merged, aligned = append_verified_window(history, window[start:])
+    return deepcopy(window[:start]) + merged if aligned else None
+
+
 def history_backfill_offset(history, window):
     """Find a single ordered placement of the saved history after an earlier prefix."""
     if not history or len(window) <= len(history):

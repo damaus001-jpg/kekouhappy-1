@@ -761,7 +761,16 @@ def main():
                 number = parse_qs(parsed.query).get('number', [''])[0]
                 try:
                     from number_history import lookup
-                    return self.respond(200, lookup(ROOT / '.device-data', number))
+                    result = lookup(ROOT / '.device-data', number)
+                    matched_devices = {row['device'] for row in [*result['conversations'], *result['sends']]}
+                    labels = device_marks.snapshot().get('labels') or {}
+                    with registry.lock:
+                        result['device_numbers'] = {
+                            udid: label for udid in matched_devices if udid
+                            if (label := (labels.get(udid) or {}).get('number')
+                                or registry.known.get(udid, {}).get('number'))
+                        }
+                    return self.respond(200, result)
                 except ValueError as exc:
                     return self.respond(400, {'error': str(exc)})
                 except (OSError, TypeError):
@@ -1091,7 +1100,9 @@ def main():
                     with workspace_service.phone_lock:
                         if not isinstance(udid,str) or udid not in {d['udid'] for d in devices} or manager.selected!=udid:
                             raise ValueError('请先选中要操作的手机')
-                        require_control({'udid':udid})
+                        # AMFI uses USB before Developer Mode can start the viewer.
+                        if udid in readonly:
+                            raise ValueError('该设备仅监看，请先允许操作')
                         with workspace_service.device_lock(udid):
                             require_manual_input(udid)
                             result=reveal_developer_mode(udid)

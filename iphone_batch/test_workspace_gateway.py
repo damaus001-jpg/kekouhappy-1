@@ -2,9 +2,11 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -14,37 +16,47 @@ from workspace_access import HEADER, signed_header
 class GatewayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        source = Path(__file__).resolve().parent
+        data = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(data.cleanup)
+        root = Path(data.name)
+        shutil.copytree(source / 'web', root / 'web')
+        cls.key = os.urandom(32)
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1',0))
             cls.port=reservation.getsockname()[1]
         cls.base=f'http://127.0.0.1:{cls.port}'
         cls.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         cls.process=subprocess.Popen([sys.executable,'-c',
-            'import controller; controller.discover=lambda:[]; import dashboard; dashboard.main()',
-            '--port',str(cls.port),'--device-map',str(Path(os.environ['LOCALAPPDATA'])/'test-devices.json')],cwd=Path(__file__).parent,
-            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=os.environ.copy(),
+            'from pathlib import Path; import controller, dashboard, workspace_access; '
+            f'controller.discover=lambda:[]; dashboard.ROOT=Path({str(root)!r}); '
+            f'workspace_access._key=bytes.fromhex({cls.key.hex()!r}); dashboard.main()',
+            '--port',str(cls.port),'--device-map',str(root/'test-devices.json')],cwd=source,
+            stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,env=os.environ.copy(),
             creationflags=0x08000000 if os.name=='nt' else 0)
+        cls.addClassCleanup(cls.close_process)
         end=time.monotonic()+20
         while time.monotonic()<end:
-            if cls.process.poll() is not None:raise RuntimeError('Isolated gateway exited')
+            if cls.process.poll() is not None:
+                error=cls.process.stderr.read().decode(errors='replace')
+                raise RuntimeError('Isolated gateway exited: ' + error)
             try:
                 cls.opener.open(cls.base+'/',timeout=.5)
             except urllib.error.HTTPError as error:
                 if error.code==403:return
             except OSError:pass
             time.sleep(.1)
-        cls.process.terminate()
-        cls.process.wait(timeout=5)
         raise RuntimeError('Isolated gateway failed to start')
 
     @classmethod
-    def tearDownClass(cls):
-        cls.process.terminate()
+    def close_process(cls):
+        if cls.process.poll() is None:cls.process.terminate()
         cls.process.wait(timeout=5)
+        cls.process.stderr.close()
 
     def request(self,path='/',method='GET',auth=False,header=None):
         headers={'User-Agent':'Pikachu-Translator Chrome'}
-        if auth:headers[HEADER]=signed_header(method,self.base+path)
+        if auth:headers[HEADER]=signed_header(method,self.base+path,key=self.key)
         if header:headers[HEADER]=header
         request=urllib.request.Request(self.base+path,headers=headers,method=method,
                                        data=b'{}' if method=='POST' else None)
@@ -68,7 +80,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(json.loads(data)['devices'],[])
 
     def test_signed_headers_cannot_be_reused_or_moved(self):
-        header=signed_header('GET',self.base+'/api/state')
+        header=signed_header('GET',self.base+'/api/state',key=self.key)
         self.assertEqual(self.request('/api/state?tampered',header=header)[0],403)
         self.assertEqual(self.request('/api/state',header=header)[0],200)
         self.assertEqual(self.request('/api/state',header=header)[0],403)

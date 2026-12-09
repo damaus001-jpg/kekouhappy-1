@@ -9,7 +9,8 @@ import time
 import uuid
 from pathlib import Path
 from message_archive import conversations
-from message_ledger import append_verified_window, history_backfill_offset, key, window_overlaps
+from message_ledger import (append_verified_window, history_backfill_offset, key,
+                            prepend_anchored_window, window_overlaps)
 from pairing_patch import PhoneTrustRequired
 from wall_timing import WallTiming, wall_attempt_id
 
@@ -292,7 +293,10 @@ class ForegroundReader:
             state.first_tail_done = False
             state.fill_retries = 0
             prior = self.service.ledger.load(device, state.number) or {}
-            if prior.get('overlap_confirmed') is False and prior.get('pending_windows') and prior.get('last_window'):
+            can_retry_anchor = (not prior.get('baseline_complete') and prepend_anchored_window(
+                prior.get('messages', []), prior.get('last_window') or []) is not None)
+            if (prior.get('overlap_confirmed') is False and prior.get('pending_windows')
+                    and prior.get('last_window') and not can_retry_anchor):
                 state.unconfirmed_window = [dict(m) for m in prior['last_window']]
                 state.attempts = 2
                 # A previously read window surrounding a short incomplete ledger
@@ -419,13 +423,15 @@ class ForegroundReader:
             history = (prior or {}).get('messages', [])
             reading = state.needs_read and self.clock() >= state.retry_at
             pending_windows = bool((prior or {}).get('pending_windows'))
+            anchored_pending = (pending_windows and not prior.get('baseline_complete')
+                                and prepend_anchored_window(history, prior.get('last_window') or []) is not None)
             # 老会话首轮短尾读：重新核准号码 + 底部窗口 + 底部核验，只有与
             # 历史唯一衔接才保存首批；歧义/短窗不够则转完整读取（2026-12-03
             # 协作分工）。职责与 quick（新会话）和普通 tail 轮询分离。
             # “首轮”只指 probe 之后第一次读取：任何一轮 reading=True 都
             # 消耗该标记，后续补读/重试一律走完整读取或 tail。
-            first_tail = (reading and not state.first_tail_done and history and not pending_windows
-                          and (prior or {}).get('overlap_confirmed') is True
+            first_tail = (reading and not state.first_tail_done and history
+                          and (anchored_pending or (not pending_windows and prior.get('overlap_confirmed') is True))
                           and not state.expand and state.attempts == 0 and state.fill_retries == 0)
             if reading:
                 state.first_tail_done = True
@@ -459,7 +465,9 @@ class ForegroundReader:
                 state.first_tail_done = True
                 messages = result.get('messages') or []
                 merged, aligned = append_verified_window(history, messages) if messages else ([], False)
-                eligible = (aligned and result.get('bottom_confirmed') and result.get('context_fingerprint')
+                anchored_prefix = (not aligned and not prior.get('baseline_complete')
+                                   and prepend_anchored_window(history, messages) is not None)
+                eligible = ((aligned or anchored_prefix) and result.get('bottom_confirmed') and result.get('context_fingerprint')
                             and not result.get('unclassified') and result.get('bounded_complete'))
                 if not eligible:
                     # 歧义或短窗不够：不改墙上数据，立即转完整读取。
@@ -473,7 +481,8 @@ class ForegroundReader:
                     if cancelled():
                         raise ReadingCancelled()
                     saved = self.service._save_visible_capture(device, state.number,
-                        {'contact': state.number, 'phone_number': state.number}, dict(result), prior)
+                        {'contact': state.number, 'phone_number': state.number}, dict(result), prior,
+                        allow_anchored_prefix=anchored_prefix)
                     persisted = self.service.ledger.load(device, state.number) or {}
                     confirmed = persisted.get('overlap_confirmed') is True
                     state.attempts = 0

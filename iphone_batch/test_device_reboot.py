@@ -109,15 +109,17 @@ class RebootDiscoveryTests(unittest.TestCase):
         devices=[target,other,unplugged]
         registry=DeviceRegistry(devices)
         manager=SimpleNamespace(lock=threading.Lock(),active=None,selected='target')
-        context=dict(controller=SimpleNamespace(discover=lambda:[{'udid':'other'}]),registry=registry,
+        context=dict(discover_for_dashboard=lambda:([{'udid':'other'}],None),registry=registry,
             workspace_service=SimpleNamespace(phone_lock=threading.Lock()),manager=manager,devices=devices,
-            notification_monitor=SimpleNamespace(update_devices=Mock()),trust_pending=set(),
+            notification_monitor=SimpleNamespace(update_devices=Mock()),unread_badge_monitor=None,trust_pending=set(),
             reconnects=SimpleNamespace(pending=lambda udid:udid=='target',snapshot=lambda _:{'reconnect_operation':'reboot'}),
-            startup_queue=SimpleNamespace(pending=lambda _:False,cancel=Mock()),stop_viewer=Mock(),
+            startup_queue=SimpleNamespace(pending=lambda _:False,cancel=Mock(),discard_ready=Mock()),stop_viewer=Mock(),
             children={'other':SimpleNamespace(poll=lambda:None)},input_readiness_lock=threading.Lock(),input_readiness={},
             retry_policy=SimpleNamespace(reset=Mock()),launch_viewer=Mock())
-        exec(compile(ast.Module(body=[refresh],type_ignores=[]),'reboot_discovery','exec'),context)
-        result=context['refresh_connected_devices']()
+        wrapper=ast.parse('def fixture():\n    device_discovery_error = None\n    return refresh_connected_devices')
+        wrapper.body[0].body.insert(1,refresh)
+        exec(compile(wrapper,'reboot_discovery','exec'),context)
+        result=context['fixture']()()
         self.assertEqual({d['udid'] for d in devices},{'target','other'})
         self.assertEqual(manager.selected,'target')
         self.assertEqual(result['removed'],1)

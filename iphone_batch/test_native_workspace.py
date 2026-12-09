@@ -4,7 +4,7 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from native_workspace import compose_toolbar, list_page
+from native_workspace import compose_toolbar, list_page, recover_campaign_list, swipe_back_from_conversation
 
 
 def rows(captions):
@@ -13,6 +13,64 @@ def rows(captions):
 
 
 class ListPageToolbarTests(unittest.TestCase):
+    def test_swipe_height_and_speed_vary_between_horizontal_swipes(self):
+        phone = Mock(base='http://phone')
+        with patch('native_workspace.random.uniform', side_effect=[.22, .016, .78, .038]), \
+                patch('native_workspace.asyncio.sleep', AsyncMock()) as sleep:
+            for height, delay in ((.22, .016), (.78, .038)):
+                phone.request.reset_mock()
+                sleep.reset_mock()
+                asyncio.run(swipe_back_from_conversation(phone))
+                touches = [call.args[2] for call in phone.request.call_args_list]
+                self.assertEqual({touch['y'] for touch in touches}, {round(height * 65535)})
+                self.assertLess(touches[0]['x'], touches[-1]['x'])
+                self.assertEqual(touches[-1]['type'], 'release')
+                self.assertEqual([call.args[0] for call in sleep.await_args_list], [delay] * 19 + [.4])
+
+    def test_recovery_swipes_right_from_new_message_and_verifies_list(self):
+        phone = Mock(base='http://phone')
+        toolbar = AsyncMock(side_effect=[None, rows(['Compose, Button'])])
+        footer = {'compose_available': False, 'page_type': 'unknown', 'input_state': 'unknown'}
+        fresh = rows(['New Message, Show Conversation Details, Button', 'To:'])
+        with patch('native_workspace.compose_toolbar', toolbar), \
+                patch('native_workspace.read_message_footer', AsyncMock(return_value=footer)), \
+                patch('native_workspace.raw_page', AsyncMock(return_value=fresh)), \
+                patch('native_workspace.asyncio.sleep', AsyncMock()):
+            asyncio.run(recover_campaign_list(None, phone, {'compose_opened_from_list': True}))
+        first, *_, last = [call.args[2] for call in phone.request.call_args_list]
+        self.assertEqual(first['type'], 'contact')
+        self.assertEqual(last['type'], 'release')
+        self.assertGreater(last['x'], first['x'])
+        phone.keys.assert_not_called()
+        self.assertEqual(toolbar.await_count, 2)
+
+    def test_unverified_variable_swipe_falls_back_to_original_center_swipe(self):
+        phone = Mock(base='http://phone')
+        toolbar = AsyncMock(side_effect=[None, None, rows(['Compose, Button'])])
+        footer = {'compose_available': False, 'page_type': 'unknown', 'input_state': 'unknown'}
+        fresh = rows(['New Message, Show Conversation Details, Button', 'To:'])
+        with patch('native_workspace.compose_toolbar', toolbar), \
+                patch('native_workspace.read_message_footer', AsyncMock(return_value=footer)), \
+                patch('native_workspace.raw_page', AsyncMock(return_value=fresh)), \
+                patch('native_workspace.random.uniform', side_effect=[.22, .016]), \
+                patch('native_workspace.asyncio.sleep', AsyncMock()) as sleep:
+            asyncio.run(recover_campaign_list(None, phone, {'compose_opened_from_list': True}))
+        touches = [call.args[2] for call in phone.request.call_args_list]
+        self.assertEqual([touch['y'] for touch in touches if touch['type'] == 'release'],
+                         [round(.22 * 65535), 32768])
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [.016] * 19 + [.4] + [.025] * 19 + [.4])
+        self.assertEqual(toolbar.await_count, 3)
+
+    def test_recovery_leaves_unrelated_draft_in_place(self):
+        phone = Mock(base='http://phone')
+        footer = {'compose_available': False, 'page_type': 'conversation', 'input_state': 'draft'}
+        with patch('native_workspace.compose_toolbar', AsyncMock(return_value=None)), \
+                patch('native_workspace.read_message_footer', AsyncMock(return_value=footer)), \
+                patch('native_workspace.raw_page', AsyncMock(return_value=rows(['Message, personal draft']))):
+            with self.assertRaisesRegex(ValueError, '已保留手机草稿'):
+                asyncio.run(recover_campaign_list(None, phone, {'compose_opened_from_list': True}))
+        phone.request.assert_not_called()
+
     def test_toolbar_only_returns_footer_records_when_recognized(self):
         phone = Mock(base='http://phone')
         with patch('native_workspace.compose_toolbar',

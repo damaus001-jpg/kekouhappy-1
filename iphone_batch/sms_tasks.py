@@ -205,6 +205,9 @@ class SmsTaskRunner:
                     was_paused = job.get("status") == "paused"
                     for item in job.get("items", []):
                         unit = self._read_unit(self._unit_path(job["id"], item.get("index")))
+                        recovery = unit.get('list_recovery', {}).get('outcome')
+                        if item.get('status') == 'sending' and recovery in ('started', 'failed'):
+                            job['paused_devices'] = sorted(set(job.get('paused_devices', ())) | {item['device']})
                         if unit.get("status") == "sent_verified":
                             item["status"] = "sent_verified"
                             item["last_send_at"] = unit.get("sent_at")
@@ -214,8 +217,12 @@ class SmsTaskRunner:
                             item["send_requested"] = True
                             item["error"] = "工作台在发送期间关闭；请核对手机，系统不会自动重发"
                         elif item.get("status") == "sending":
-                            item["status"] = "queued"
-                            item["error"] = None
+                            if recovery:
+                                item.update(status='failed', phase='failed',
+                                            error='发送前失败，工作台在记录结果时关闭')
+                            else:
+                                item["status"] = "queued"
+                                item["error"] = None
                     uncertain = any(item.get("status") == "uncertain" for item in job.get("items", []))
                     if was_paused:
                         job["status"] = "paused"
@@ -923,25 +930,33 @@ class SmsTaskRunner:
                     return
                 except Exception as exc:
                     unit = self._read_unit(unit_path)
+                    recovery = unit.get('list_recovery', {})
+                    blocked = recovery.get('outcome') in ('started', 'failed')
+                    if not recovery and unit.get('preparation_stage'):
+                        blocked = True  # The native worker exited before it could verify recovery.
+                    reason = str(exc)[:300]
+                    if blocked:
+                        reason += '；未确认返回短信列表'
+                        if recovery.get('error'):
+                            reason += '：' + recovery['error']
                     if unit.get('status') == 'sent_verified':
                         self._update_item(identifier, index, status='sent_verified', phase='return_failed',
-                            last_send_at=unit.get('sent_at'), error='已发送，返回短信列表失败：' + str(exc)[:300])
-                        with self.lock:
-                            job = self.jobs[identifier]
-                            job['navigation_failed'] = True
-                            job['error'] = '已发送，返回短信列表失败；该设备已停止，其余设备继续发送'
-                            self._save(job)
-                        # Stop only this device's queue. Other devices keep
-                        # sending; the confirmed send is never replayed.
-                        return
-                    requested = unit.get('status') == 'send_requested'
-                    self._update_item(identifier, index,
-                        status='skipped' if requested else 'failed',
-                        phase='skipped' if requested else 'failed',
-                        error='发送结果不明，已跳过且未重发；请核对手机' if requested else str(exc)[:500])
-                    # One bad number must not stop the rest of the campaign.
-                    # The loop continues with the next queued number for this
-                    # device; skipped/failed markers are never replayed.
+                            last_send_at=unit.get('sent_at'), error='已发送，返回短信列表失败：' + reason)
+                        if not blocked:
+                            with self.lock:
+                                job = self.jobs[identifier]
+                                job['navigation_failed'] = True
+                                job['error'] = '已发送，返回短信列表失败；该设备已停止，其余设备继续发送'
+                                self._save(job)
+                            return
+                    else:
+                        requested = unit.get('status') == 'send_requested'
+                        status = 'skipped' if requested else 'failed'
+                        if requested:
+                            reason = '发送结果不明，已跳过且未重发；请核对手机' + ('；' + reason if blocked else '')
+                        self._update_item(identifier, index, status=status, phase=status, error=reason)
+                    if blocked and device in self._pending_devices(self._get(identifier)):
+                        self.pause_device(identifier, device)
                     continue
                 sent_at = unit.get('sent_at') or _iso_now()
                 anchor = _epoch(unit.get('send_requested_at')) or _epoch(sent_at)

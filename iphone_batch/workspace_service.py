@@ -14,7 +14,7 @@ from message_archive import conversations, archive_reading
 from translation import load_config, Translator, TranslationError
 from send_policy import validate_send_text
 from message_ledger import (MessageLedger, append_window, append_verified_window,
-                            backfill_verified_window, unresolved_windows)
+                            backfill_verified_window, prepend_anchored_window, unresolved_windows)
 from message_backup import read_snapshot
 
 ROOT = Path(__file__).resolve().parent / '.device-data'
@@ -418,7 +418,8 @@ class WorkspaceService:
                     'phone_number': contact, 'message_count': len(messages), 'scope': scope,
                     'history_complete': False, 'baseline_complete': True, 'mode': 'incremental', 'added': added}
 
-    def _save_visible_capture(self, device, contact, identity, current, prior, reason=None):
+    def _save_visible_capture(self, device, contact, identity, current, prior, reason=None,
+                              *, allow_anchored_prefix=False):
         """Show the live viewport immediately; never start a database backup here."""
         began = time.monotonic()
         window = current.get('messages') or []
@@ -430,9 +431,13 @@ class WorkspaceService:
         full_capture = verified_full_capture(current)
         if history:
             merged, aligned = append_verified_window(history, window)
-            if (not aligned and not reason and not prior.get('baseline_complete')
-                    and full_capture):
-                backfilled = backfill_verified_window(history, window)
+            if not aligned and not reason and not prior.get('baseline_complete'):
+                backfilled = prepend_anchored_window(history, window) if full_capture or (
+                    allow_anchored_prefix and current.get('bottom_confirmed')
+                    and current.get('bounded_complete') and current.get('context_fingerprint')
+                    and not current.get('unclassified')) else None
+                if backfilled is None and full_capture:
+                    backfilled = backfill_verified_window(history, window)
                 if backfilled is not None:
                     merged, aligned = backfilled, True
                     pending = unresolved_windows(pending, window)

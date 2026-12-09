@@ -33,7 +33,8 @@ async def read_message_footer(service):
     observed = []
     def found(item):
         observed.append({'caption': item.caption or '', 'platform_identifier': item.platform_identifier})
-        return classify_footer(observed)['page_type'] != 'unknown'
+        page = classify_footer(observed)
+        return page['compose_available'] or page['page_type'] == 'conversation'
     result = await scan(service, limit=4, seconds=3, settle=0, reverse=True, stop_when=found)
     records = [{'caption': item.caption or '', 'platform_identifier': item.platform_identifier} for item in result]
     return {**classify_footer(records), 'elements_checked': len(records),

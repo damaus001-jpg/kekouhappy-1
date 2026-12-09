@@ -44,7 +44,9 @@ class ComposeRecipientFlowTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(native.asyncio, 'sleep', new=AsyncMock()):
             await native.enter_compose_recipient(None, phone, number, verify_selection=True,
                 progress=lambda stage, evidence: progress.append((stage, evidence)))
-        phone.paste.assert_awaited_once_with(number)
+        phone.paste.assert_awaited_once()
+        self.assertEqual(phone.paste.await_args.args, (number,))
+        self.assertTrue(callable(phone.paste.await_args.kwargs['progress']))
         self.assertEqual([call.args[0] for call in phone.keys.await_args_list], [[0x28], [], [0x28], []])
         self.assertEqual([e['attempt'] for stage, e in progress if stage == 'recipient_input'], [1, 2])
 

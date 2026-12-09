@@ -2,7 +2,7 @@
 
 目标是原电脑损毁后，使用项目源码，在联网的 Windows 11 x64 电脑上重新安装依赖并运行项目。恢复措施位于项目目录，客户端没有新增备份页面、按钮或浏览器资料同步功能。
 
-当前本地恢复版本为 v0.1.39。远端强推后，`master` 提供当前版本，`v0.1.39` 标签保留该版本的固定恢复点；历史标签 v0.1.36 等亦已推送保留。原生 VNC 是平级独立项目，不包含在本仓库恢复范围。8070 后台安装包需配套接入控制协议的皮卡丘构建；开发源码启动方式仍保留。设备 5 坐标触控偶发失效等实机验收项仍未解决；Apple USB 驱动（WUDF）在 18 台并发时崩溃复发，需人工驱动修复。详见 [本次存档](SESSION_ARCHIVE_2026-11-29_v0.1.39.md)。
+当前恢复版本为 v0.1.63。使用 `master` 获取最新源码，使用 `v0.1.63` 获取这次固定恢复点。8070 后台安装包通过已接入协议的皮卡丘启动，开发源码也可通过 `Start.ps1` 启动。原生 VNC 由平级独立项目维护。构建记录和实机验收状态见 [v0.1.63 存档](SESSION_ARCHIVE_2026-12-09_v0.1.63.md)。
 
 ## 一键恢复（Windows 11 x64）
 
@@ -43,7 +43,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1
 - Python 3.13 x64，创建项目自己的 `.venv`。
 - Node.js 24 或更新版本，用于打开 ChatGPT 并填入资料的本机助手。
 - Apple 移动设备驱动：已有服务时复用，否则通过 Apple iTunes 安装包准备。
-- `requirements-windows.lock.txt` 中的完整固定版本 Python 依赖，当前设备通信依赖为pymobiledevice3 11.49.5。
+- `requirements-windows.lock.txt` 中的完整固定版本 Python 依赖，当前设备通信依赖为 pymobiledevice3 11.50.3。
 
 完成后运行 `pip check` 和环境检测。安装需要网络和软件安装权限，Windows UAC 或首次安装许可可能需要人工确认。安装失败会停止，修正后可重试。驱动安装可能需要重启电脑。
 
@@ -72,6 +72,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Start.ps1
 本方案恢复的是项目代码、素材、依赖和运行环境，不恢复客户端历史业务数据：已保存短信、回复记录、浏览器里的编号/备注/待跟进标记、Cookies、原机登录状态均不包含在仓库中。手机本身的数据仍由手机保存。
 
 ## 检查与演练记录
+
+需要重新生成 8070 安装包时，通过 Git 克隆仓库并检出同名标签，打包器会通过 Git 枚举源码文件。完成依赖安装后，准备 Inno Setup 的 `ISCC.exe` 和微软 x64 VC143 CRT。将实际编译器路径传给 `--iscc`。如果没有安装 Visual Studio Build Tools 的标准 CRT 目录，再用 `--crt` 指定官方 `Microsoft.VC143.CRT` 目录。
+
+```powershell
+.\.venv\Scripts\python.exe tools\build_8070_installer.py --host-only --iscc 'C:\path\to\ISCC.exe'
+```
+
+详细的打包检查和安装边界见 [PACKAGING_8070.md](tools/PACKAGING_8070.md)。
 
 ```powershell
 .\.venv\Scripts\python.exe tools\environment_check.py

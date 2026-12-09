@@ -53,6 +53,63 @@ class SmsTaskRunnerTests(unittest.TestCase):
         self.assertEqual([row[2] for row in sorted(self.deliveries, key=lambda row: row[1])],
                          ["First", "Second", "First"])
 
+    def test_recovered_failure_continues_with_next_number_on_same_phone(self):
+        def deliver(device, job, item, path):
+            if item['index'] == 0:
+                record = json.loads(path.read_text(encoding='utf-8'))
+                record['list_recovery'] = {'outcome': 'verified'}
+                SmsTaskRunner.write_unit_status(path, record, 'ready')
+                raise ValueError('收件号码未确认')
+            return self.deliver(device, job, item, path)
+
+        self.runner.deliver = deliver
+        task = self.runner.create(self.body(concurrency=1, devices={'phone-a': {'min': 1, 'max': 1}}))
+        self.runner._run_job(task['id'])
+        result = self.runner.snapshot(task['id'])
+        self.assertEqual(result['status'], 'completed_with_errors')
+        self.assertEqual(result['counts'], {'failed': 1, 'sent_verified': 2})
+        self.assertEqual([number for _, number, _ in self.deliveries], self.body()['numbers'][1:])
+
+    def test_failed_recovery_pauses_only_its_phone_until_resumed(self):
+        paused = threading.Event()
+        other_sent = threading.Event()
+
+        def deliver(device, job, item, path):
+            if item['index'] == 0:
+                record = json.loads(path.read_text(encoding='utf-8'))
+                record['list_recovery'] = {'outcome': 'failed'}
+                SmsTaskRunner.write_unit_status(path, record, 'ready')
+                raise ValueError('收件号码未确认')
+            result = self.deliver(device, job, item, path)
+            if device == 'phone-b':
+                other_sent.set()
+            return result
+
+        def pause_after_recovery(identifier, device):
+            result = pause_device(identifier, device)
+            paused.set()
+            return result
+
+        self.runner.deliver = deliver
+        pause_device = self.runner.pause_device
+        task = self.runner.create(self.body())
+        identifier = task['id']
+        worker = threading.Thread(target=self.runner._run_job, args=(identifier,), daemon=True)
+        with patch.object(self.runner, 'pause_device', side_effect=pause_after_recovery):
+            worker.start()
+            try:
+                self.assertTrue(paused.wait(3))
+                self.assertTrue(other_sent.wait(3))
+                self.assertEqual(self.runner.snapshot(identifier)['paused_devices'], ['phone-a'])
+                self.assertFalse(any(device == 'phone-a' for device, _, _ in self.deliveries))
+                self.runner.resume_device(identifier, 'phone-a')
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(self.runner.snapshot(identifier)['counts'], {'failed': 1, 'sent_verified': 2})
+            finally:
+                self.stopping.set()
+                worker.join(3)
+
     def test_takeover_waits_for_in_flight_and_failed_resume_preserves_pause(self):
         began = threading.Event()
         finish = threading.Event()

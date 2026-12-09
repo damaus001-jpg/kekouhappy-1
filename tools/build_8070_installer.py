@@ -191,7 +191,9 @@ def main():
     for name in ('check_8070_install.py','PACKAGING_8070.md','PERFORMANCE_8070.md','TOUCH_DIAGNOSTICS_8070.md'):
         shutil.copy2(ROOT/'tools'/name,stage/'tools'/name)
     shutil.copy2(ROOT/'iphone_batch/WORKSPACE.md',stage/'iphone_batch/WORKSPACE.md')
-    (ROOT/'.tmp/8070-current-build.json').write_text(json.dumps({'build':str(build),'stage':str(stage)}),encoding='utf-8')
+    current_build=ROOT/'.tmp/8070-current-build.json'
+    current_build.parent.mkdir(exist_ok=True)
+    current_build.write_text(json.dumps({'build':str(build),'stage':str(stage)}),encoding='utf-8')
     finish(stage,build,iscc,version)
 
 

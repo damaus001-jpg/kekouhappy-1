@@ -561,7 +561,7 @@ function syncDeveloperModeButton(){
  const selectedDevice=latest.find(device=>device.udid===active);
  if(deviceSetupLabel){deviceSetupLabel.textContent=selectedDevice?'设备'+deviceLabel(selectedDevice,latest.indexOf(selectedDevice)).number:'';deviceSetupLabel.hidden=!selectedDevice;}
  if(!revealDeveloperModeButton)return;
-    revealDeveloperModeButton.disabled=!active||latest.find(d=>d.udid===active)?.enabled===false||latest.find(d=>d.udid===active)?.readonly===true||busy||workspaceBusy||revealingDeveloperMode||devicePreview;
+ revealDeveloperModeButton.disabled=!selectedDevice||selectedDevice.readonly===true||busy||workspaceBusy||revealingDeveloperMode||devicePreview;
  revealDeveloperModeButton.textContent=revealingDeveloperMode?'正在显示入口…':'显示开发者入口';
  if(developerModeFeedbackDevice!==active){
   developerModeFeedbackDevice=active;
@@ -569,7 +569,7 @@ function syncDeveloperModeButton(){
  }
 }
 revealDeveloperModeButton?.addEventListener('click',async()=>{
- if(!active||busy||workspaceBusy||revealingDeveloperMode||devicePreview)return;
+ if(revealDeveloperModeButton.disabled)return;
  const device=active;
  const row=latest.find(d=>d.udid===device);
  const label=row?deviceLabel(row,latest.indexOf(row)).number:device.slice(-8);
@@ -1390,7 +1390,14 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
   numberHistoryResults.hidden=show;
   if(show)numberHistoryStatus.textContent='';
  }
- function renderNumberHistorySends(sends,summary){
+ function numberHistoryDeviceText(udid,deviceNumbers){
+  const index=latest.findIndex(device=>device.udid===udid);
+  const label=String(index>=0?deviceLabel(latest[index],index).number:deviceNumbers[udid]||'').trim();
+  if(!label)return '设备编号未知';
+  if(label.startsWith('设备'))return label;
+  return '设备'+(/^\d+$/.test(label)?label.padStart(2,'0'):label);
+ }
+ function renderNumberHistorySends(sends,summary,deviceNumbers){
   numberHistorySends.replaceChildren();
   const heading=historyElement('div','number-history-section-title',
    `发送记录：已确认 ${summary.sent||0} · 失败 ${summary.failed||0} · 结果不明 ${summary.uncertain||0} · 共 ${summary.total||0} 条`);
@@ -1404,13 +1411,12 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
     const status=String(row.status||'');
     const badge=historyElement('span','number-history-send-status'+(status==='failed'?' failed':status==='uncertain'?' uncertain':status==='sent_verified'?' sent':''),
      sendStatusLabels[status]||status||'状态未知');
-    const whoLabel=deviceName(row.device||'');
-    const who=whoLabel?(whoLabel.startsWith('设备 ')?whoLabel:'设备 '+whoLabel):'';
+    const deviceBadge=historyElement('span','number-history-device',numberHistoryDeviceText(row.device,deviceNumbers));
     const source=row.source==='manual'?'手动回复':(row.task_name||'任务发送');
     const meta=historyElement('span','number-history-send-meta',
-     [historyStamp(row.sent_at)||historyStamp(row.created_at)||'时间未知',who,source].filter(Boolean).join(' · '));
+     [historyStamp(row.sent_at)||historyStamp(row.created_at)||'时间未知',source].join(' · '));
     const head=historyElement('div','number-history-send-head');
-    head.append(badge,meta);
+    head.append(deviceBadge,badge,meta);
     item.append(head);
     if(row.text)item.append(historyElement('div','number-history-send-text',row.text));
     if(row.error)item.append(historyElement('div','number-history-send-error',row.error));
@@ -1421,17 +1427,16 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
   }
   numberHistorySends.hidden=false;
  }
- function renderNumberHistoryThreads(conversations){
+ function renderNumberHistoryThreads(conversations,deviceNumbers){
   numberHistoryThreads.replaceChildren();
   for(const group of conversations){
    const section=historyElement('section','number-history-thread');
    const heading=historyElement('div','number-history-thread-head');
-   const deviceLabelText=deviceName(group.device||'');
-   const title=historyElement('strong','number-history-thread-title',
-    deviceLabelText.startsWith('设备 ')?deviceLabelText:'设备 '+deviceLabelText);
+   const title=historyElement('strong','number-history-thread-title');
+   title.append(historyElement('span','number-history-device',numberHistoryDeviceText(group.device,deviceNumbers)));
    const contact=String(group.contact||'').trim();
    const phone=String(group.phone_number||'').trim();
-   if(contact&&contact.replace(/\D/g,'')!==phone.replace(/\D/g,''))title.textContent+=' · '+contact;
+   if(contact&&contact.replace(/\D/g,'')!==phone.replace(/\D/g,''))title.append(' · '+contact);
    const meta=historyElement('span','muted',
     `${group.message_count||0} 条气泡 · ${group.snapshots||0} 份已保存记录 · 最近保存 ${historyStamp(group.last_captured)||'时间未知'}`);
    heading.append(title,meta);
@@ -1486,8 +1491,9 @@ refresh();refreshCpuUsage();loadBackendMarks();if(!devicePreview){setInterval(re
    const total=(data.conversations||[]).reduce((count,item)=>count+(item.message_count||0),0);
    numberHistoryCount.textContent=` · 已上墙 ${total} 条气泡 · ${(data.conversations||[]).length} 个设备会话 · 发送记录 ${data.send_summary?.total||0} 条`;
    numberHistoryStatus.textContent='';
-   renderNumberHistorySends(data.sends||[],data.send_summary||{});
-   renderNumberHistoryThreads(data.conversations||[]);
+   const deviceNumbers=data.device_numbers||{};
+   renderNumberHistorySends(data.sends||[],data.send_summary||{},deviceNumbers);
+   renderNumberHistoryThreads(data.conversations||[],deviceNumbers);
    numberHistoryEmpty.hidden=total>0;
    numberHistoryEmpty.textContent=(data.send_summary?.total||0)>0
     ?'没有找到该号码已上墙的气泡；上方发送记录显示它有过发送。'

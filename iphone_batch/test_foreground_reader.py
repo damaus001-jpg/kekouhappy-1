@@ -293,6 +293,32 @@ class ForegroundReaderTests(unittest.TestCase):
         self.assertEqual([m['text'] for m in self.service.ledger.load('one', NUMBER)['messages']],
                          ['A', 'B', 'C'])
 
+    def test_first_tail_restores_earlier_visible_bubbles_from_timed_anchor(self):
+        anchor = dict(message('Last'), time='12:05\u202fPM', element_id='bottom')
+        result = window(['Earlier', 'Last'], bottom_confirmed=True)
+        result['messages'][0].update(time='11:55 AM', element_id='earlier')
+        result['messages'][1].update(time='12:05 PM', element_id='bottom')
+        prior = self.service.ledger.commit('one', NUMBER, [anchor], result['messages'], False,
+                                          pending=[{'messages': result['messages']}])
+        self.identify()
+        response = self.tick(result)
+        self.assertEqual(response['phase'], 'saved')
+        self.assertEqual(self.calls, ['auto_probe', 'auto_first_tail'])
+        saved = self.service.ledger.load('one', NUMBER)
+        self.assertEqual([row['text'] for row in saved['messages']], ['Earlier', 'Last'])
+        self.assertEqual(saved['messages'][-1]['message_id'], prior['messages'][0]['message_id'])
+        self.assertEqual(saved['pending_windows'], [])
+        self.assertEqual(self.reader.states['test-client'].retry_at, self.clock + 5)
+
+    def test_first_tail_with_reused_element_and_different_time_stays_unconfirmed(self):
+        anchor = dict(message('Last'), time='12:05 PM', element_id='bottom')
+        self.service.ledger.commit('one', NUMBER, [anchor], [], True)
+        result = window(['Earlier', 'Last'], bottom_confirmed=True)
+        result['messages'][1]['element_id'] = 'bottom'
+        self.identify()
+        self.assertEqual(self.tick(result)['phase'], 'waiting')
+        self.assertEqual(self.service.ledger.load('one', NUMBER)['messages'][0]['time'], '12:05 PM')
+
     def test_first_old_conversation_short_tail_keeps_two_real_same_text_bubbles(self):
         self.service.ledger.commit('one', NUMBER, list(map(message, ['A', 'Okay', 'Okay'])), [], True)
         self.identify()

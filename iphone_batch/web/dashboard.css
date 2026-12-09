@@ -446,9 +446,17 @@ html body .phone-panel>.section-title .device-setup-device:not([hidden]){display
 
 .sms-task-list-dialog .new-sms-dialog-header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
 .sms-task-list-dialog .new-sms-dialog-header h2{flex:none;font-size:20px}
-.number-history-form{display:flex;gap:8px;flex:1;min-width:260px}
-.number-history-form input{flex:1;min-width:0;padding:8px 10px;background:#151d17;border:1px solid #46513a;border-radius:6px;color:var(--ink);font-size:14px;line-height:1.5}
-.number-history-form button{flex:none;padding:8px 16px;font-size:13px}
+.number-history-form{display:grid;grid-template-columns:minmax(0,1fr) 66px;align-items:center;gap:4px;flex:0 1 272px;width:100%;max-width:272px;min-width:0;margin-inline-start:auto;padding:3px;border:1px solid #46513a;border-radius:10px;background:#151d17}
+.number-history-form:focus-within{border-color:var(--workspace-accent-edge,#b4a45f);box-shadow:0 0 0 2px var(--workspace-accent-a55,#d5bd6855)}
+.number-history-field{position:relative;display:block;min-width:0;color:#99a58f}
+.number-history-field::before,.number-history-field::after{content:"";position:absolute;pointer-events:none}
+.number-history-field::before{left:9px;top:calc(50% - 7px);width:9px;height:9px;border:1.5px solid currentColor;border-radius:50%}
+.number-history-field::after{left:18px;top:calc(50% + 3px);width:5px;height:1.5px;border-radius:2px;background:currentColor;transform:rotate(45deg)}
+.number-history-form input{display:block;width:100%;min-width:0;height:32px;padding:0 5px 0 29px;border:0;background:transparent;color:var(--ink);font-size:14px;font-variant-numeric:tabular-nums}
+.number-history-form input::placeholder{color:#99a58f}
+.number-history-form input:focus-visible{outline:none}
+.number-history-form button{height:32px;padding:0 6px;border-radius:7px;font-size:13px;white-space:nowrap}
+.number-history-form button:focus-visible{outline-offset:-4px;outline-color:currentColor}
 .number-history-results{display:flex;flex-direction:column;gap:12px;max-height:68vh;overflow:auto;padding:2px}
 .number-history-results[hidden],.number-history-sends[hidden],#number-history-empty[hidden],#number-history-note[hidden]{display:none}
 .number-history-summary{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
@@ -462,6 +470,7 @@ html body .phone-panel>.section-title .device-setup-device:not([hidden]){display
 .number-history-send{border-top:1px solid #414c37;padding-top:7px}
 .number-history-send:first-child{border-top:0;padding-top:0}
 .number-history-send-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px}
+.number-history-device{display:inline-block;flex:none;padding:3px 8px;border-radius:6px;background:#313c2e;color:#dce8d6;font-size:12px;font-weight:600;line-height:1.25;font-variant-numeric:tabular-nums}
 .number-history-send-status{flex:none;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.08);color:#cfd8c4;font-size:11px;font-weight:600}
 .number-history-send-status.sent{background:rgba(104,178,116,.18);color:#a9d8ae}
 .number-history-send-status.failed{background:rgba(210,93,93,.18);color:#f3a59b}
@@ -473,6 +482,7 @@ html body .phone-panel>.section-title .device-setup-device:not([hidden]){display
 .number-history-thread{border:1px solid #414c37;border-radius:8px;background:#f7f9f5;overflow:hidden}
 .number-history-thread-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 12px;border-bottom:1px solid #e3e8e1;background:#eef2e9;font-size:12px;color:#79857f}
 .number-history-thread-title{color:#23302d;font-size:13px}
+.number-history-thread-title .number-history-device{background:#dce8d7;color:#304a36}
 .number-history-messages{display:flex;flex-direction:column;gap:12px;padding:12px;max-height:380px;overflow:auto;background:#f7f9f5}
 .number-history-messages .message-date{align-self:center;text-align:center;font-size:12px;line-height:1.6;color:#79857f}
 .number-history-messages .message-meta{color:#79857f;font-size:11px;margin-bottom:5px}
@@ -480,4 +490,5 @@ html body .phone-panel>.section-title .device-setup-device:not([hidden]){display
 .number-history-messages .message-status.failed{color:#b23b3b}
 .number-history-messages .bubble{color:#405047}
 .number-history-empty-note{font-size:12px;line-height:1.6}
-@media(max-width:700px){.sms-task-list-dialog .new-sms-dialog-header{align-items:stretch}.number-history-form{order:3;width:100%;min-width:0}.number-history-form input{font-size:16px}.number-history-results{max-height:72vh}.number-history-send-list{max-height:none}.number-history-messages{max-height:300px}}
+@media(max-width:560px){.sms-task-list-dialog .new-sms-dialog-header{justify-content:space-between}.number-history-form{order:3;flex-basis:100%;margin-inline-start:0}.number-history-form input{font-size:16px}}
+@media(max-width:700px){.number-history-results{max-height:72vh}.number-history-send-list{max-height:none}.number-history-messages{max-height:300px}}

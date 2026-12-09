@@ -5,6 +5,7 @@ from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
+import random
 import re
 import sys
 import time
@@ -303,28 +304,45 @@ def composer_has_draft(captions):
             or any(c.startswith('Send, Button') for c in captions))
 
 
-async def wait_compose_page(service, predicate, error, *, attempts=4, seconds=6, progress=None, stage=None):
+async def wait_compose_page(service, predicate, error, *, attempts=4, seconds=6,
+                            progress=None, stage=None, paste_matches=None):
     """Retry observations only; never repeat a paste, Enter or send action."""
     deadline = time.monotonic() + seconds
+    evidence = {}
+    timed_out = False
     for attempt in range(attempts):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            timed_out = True
             break
         try:
             records = await asyncio.wait_for(raw_page(service), remaining)
         except asyncio.TimeoutError:
+            timed_out = True
             break
+        except Exception as exc:
+            if progress and paste_matches is not None:
+                progress(stage, {**evidence, 'verification_finished': True,
+                                 'error_type': type(exc).__name__})
+            raise
+        confirmed = predicate(records)
         if progress:
             captions = [row['caption'] for row in records]
-            progress(stage, {'attempt': attempt + 1, 'elements': len(records),
+            evidence = {'attempt': attempt + 1, 'elements': len(records),
                 'has_to': any(c.startswith('To:') for c in captions),
                 'has_composer': any(c == 'Message' or c.startswith('Message, ') for c in captions),
                 'draft_observed': composer_has_draft(captions),
-                'scan_reason': getattr(records, 'reason', 'observed')})
-        if predicate(records):
+                'scan_reason': getattr(records, 'reason', 'observed')}
+            if paste_matches is not None:
+                evidence['paste_verified'] = paste_matches(records)
+                evidence['page_verified'] = confirmed
+            progress(stage, evidence)
+        if confirmed:
             return records
         if attempt + 1 < attempts:
             await asyncio.sleep(.2)
+    if progress and paste_matches is not None:
+        progress(stage, {**evidence, 'verification_finished': True, 'timed_out': timed_out})
     raise ValueError(error)
 
 
@@ -404,14 +422,18 @@ async def verify_reply_context(service, phone, current, record, *, prepared_body
             current = await read(service)
 
 
+def body_matches(rows, text):
+    # Accept only known accessibility traits following the exact intended body.
+    suffixes = ('', ', Text Field', ', Text View', ', Text Message, SMS', ', iMessage')
+    expected = {'Message, ' + text + suffix for suffix in suffixes}
+    return sum(row['caption'] in expected for row in rows) == 1
+
+
 def prepared_send_control(prepared, number, text):
     if prepared.get('phone_number') != number:
         raise ValueError('粘贴后收件人发生变化，未执行发送')
     rows = prepared.get('raw_elements', [])
-    # Accept only known accessibility traits following the exact intended body.
-    suffixes = ('', ', Text Field', ', Text View', ', Text Message, SMS', ', iMessage')
-    inputs = [row for row in rows if row['caption'] in {'Message, '+text+suffix for suffix in suffixes}]
-    if len(inputs) != 1:
+    if not body_matches(rows, text):
         raise ValueError('正文未成功填入手机短信输入框，或输入内容不一致；未执行发送')
     buttons = [row for row in rows if row['caption'].startswith('Send, Button')
                and 'Dimmed' not in row['caption'] and 'Disabled' not in row['caption']]
@@ -461,6 +483,8 @@ async def enter_compose_recipient(service, phone, number, *, verify_selection=Fa
     # Match the smooth local follow-up-number path: normalize the current page
     # and preserve drafts before opening a fresh compose sheet.
     await list_page(service, phone, toolbar_only=True)
+    if progress:
+        progress('compose_opening', {})
     await phone.chord(0x11)
     await asyncio.sleep(.3)
     def blank(records):
@@ -470,10 +494,18 @@ async def enter_compose_recipient(service, phone, number, *, verify_selection=Fa
             for c in captions for title in ('New Message', 'New iMessage', 'New Text Message')))
     await wait_compose_page(service, blank, '未确认空白收件人输入栏，已停止',
                             progress=progress, stage='blank_compose')
-    await phone.paste(key)
+    if progress:
+        await phone.paste(key, progress=lambda step, evidence:
+            progress('recipient_paste_' + step, evidence))
+    else:
+        await phone.paste(key)
     await asyncio.sleep(.3)
-    await wait_compose_page(service, lambda rows: typed_recipient_confirmed(rows, key),
-        '输入的完整号码未确认，未打开会话', progress=progress, stage='recipient_input')
+    def recipient_matches(rows):
+        return typed_recipient_confirmed(rows, key)
+
+    await wait_compose_page(service, recipient_matches,
+        '输入的完整号码未确认，未打开会话', progress=progress, stage='recipient_input',
+        paste_matches=recipient_matches)
     # The accepted flow is two complete Enter presses after the typed number.
     # Do not inspect body/draft controls between them: iMessage can expose only
     # its recipient subtree until the second Enter transfers keyboard focus.
@@ -519,6 +551,24 @@ async def toolbar_missing_message(service):
             + ('；'.join(captions) if captions else '未读到任何底部元素'))
 
 
+async def swipe_back_from_conversation(phone, *, fixed=False):
+    # Keep the original center swipe as the fallback for a failed variable gesture.
+    y = 32768 if fixed else round(random.uniform(.22, .78) * 65535)
+    step_delay = .025 if fixed else random.uniform(.016, .038)
+    try:
+        for step in range(19):
+            x = round((.015 + (.78-.015)*step/18)*65535)
+            phone.request(phone.base,'/touch',{'type':'contact','x':x,'y':y})
+            await asyncio.sleep(step_delay)
+    finally:
+        phone.request(phone.base,'/touch',{'type':'release','x':round(.78*65535),'y':y})
+    await asyncio.sleep(.4)
+
+
+class SmsListSwipeError(ValueError):
+    """A swipe was attempted but the list was not verified."""
+
+
 async def list_page(service, phone, toolbar_only=False):
     if toolbar_only:
         toolbar = await compose_toolbar(service)
@@ -530,20 +580,17 @@ async def list_page(service, phone, toolbar_only=False):
         captions = [r['caption'] for r in records]
         if not composer_is_empty(captions):
             raise ValueError('手机有未发送草稿，请先处理草稿；没有切换会话')
-        # Standard edge-back gesture requested by the user, independent of screenshots.
         try:
-            for step in range(19):
-                x = round((.015 + (.78-.015)*step/18)*65535)
-                phone.request(phone.base,'/touch',{'type':'contact','x':x,'y':32768})
-                await asyncio.sleep(.025)
-        finally:
-            phone.request(phone.base,'/touch',{'type':'release','x':round(.78*65535),'y':32768})
-        await asyncio.sleep(.4)
+            await swipe_back_from_conversation(phone)
+        except (OSError, ValueError) as exc:
+            if toolbar_only:
+                raise SmsListSwipeError(str(exc)) from exc
+            raise
         if toolbar_only:
             toolbar = await compose_toolbar(service)
             if toolbar is not None:
                 return toolbar
-            raise ValueError(await toolbar_missing_message(service))
+            raise SmsListSwipeError(await toolbar_missing_message(service))
         records = await raw_page(service)
     if toolbar_only:
         # Shortest-path callers never fall back to the full top-header scan:
@@ -588,6 +635,40 @@ def write_task_unit(path, value, status, *, error=None, sent_at=None):
     SmsTaskRunner.write_unit_status(path, value, status, error=error, sent_at=sent_at)
 
 
+async def recover_campaign_list(service, phone, record, *, fixed_first=False):
+    if await compose_toolbar(service) is not None:
+        return
+    for fixed_swipe in ((True,) if fixed_first else (False, True)):
+        footer = await read_message_footer(service)
+        if footer['compose_available']:
+            return
+        rows = await raw_page(service)
+        captions = [row['caption'] for row in rows]
+        has_draft = composer_has_draft(captions) or footer['input_state'] == 'draft'
+        empty = not has_draft and (composer_is_empty(captions) or footer['input_state'] == 'empty')
+        new_message = any(c.startswith(title + ', Show Conversation Details') for c in captions
+                          for title in ('New Message', 'New iMessage', 'New Text Message'))
+        body_paste = record.get('paste_diagnostics', {}).get('body', {})
+        own_body = ('shortcut' in body_paste and body_matches(rows, record['text'])
+                    and task_recipient_confirmed(rows, record['number']))
+        fresh_compose = new_message and record.get('compose_opened_from_list') and not has_draft
+        if not (empty or own_body or fresh_compose):
+            raise ValueError('无法确认输入框为空或仅有本条任务正文，已保留手机草稿')
+        if not (new_message or footer['page_type'] == 'conversation'
+                or any(', Show Conversation Details, Button' in c for c in captions)):
+            raise ValueError('无法确认当前是短信新建页或会话页')
+        try:
+            await swipe_back_from_conversation(phone, fixed=fixed_swipe)
+        except (OSError, ValueError):
+            if fixed_swipe:
+                if await compose_toolbar(service) is not None:
+                    return
+                raise
+        if await compose_toolbar(service) is not None:
+            return
+    raise ValueError('退出后仍未确认短信列表')
+
+
 async def send_task_unit(service, args, record_path):
     """Send one persisted task unit only after exact recipient/body checks."""
     task_root = (ROOT/'workspace'/'sms-tasks').resolve()
@@ -609,13 +690,54 @@ async def send_task_unit(service, args, record_path):
     if not re.fullmatch(r'\+[1-9][0-9]{6,14}', str(number or '')):
         raise ValueError('短信任务号码无效')
     phone = NativeConversation(sms_campaign=True); phone.base = args.base
+    try:
+        return await send_prepared_task_unit(service, phone, record_path, record, number, text)
+    except Exception as exc:
+        status = record['status']
+        record['list_recovery'] = {'outcome': 'started'}
+        write_task_unit(record_path, record, status)
+        try:
+            await recover_campaign_list(service, phone, record, fixed_first=isinstance(exc, SmsListSwipeError))
+        except Exception as recovery_error:
+            record['list_recovery'] = {'outcome': 'failed', 'error': str(recovery_error)[:160]}
+        else:
+            record['list_recovery'] = {'outcome': 'verified'}
+            if status == 'sent_verified':
+                write_task_unit(record_path, record, status)
+                return {'status': status, 'device': record['device'], 'phone_number': number,
+                        'sent_at': record['sent_at']}
+        write_task_unit(record_path, record, status)
+        raise
 
+
+async def send_prepared_task_unit(service, phone, record_path, record, number, text):
     # Follow the same normalized page-opening route as a click on the local
     # follow-up number list. A brand-new recipient has no history to read yet,
     # so the verified recipient chip and empty composer are enough to proceed.
     def preparation_progress(stage, evidence):
         record.update(preparation_stage=stage, preparation_evidence=evidence)
+        diagnostics = record.setdefault('paste_diagnostics', {
+            'recipient': {'outcome': 'not_attempted'}, 'body': {'outcome': 'not_attempted'}})
+        if stage == 'compose_opening':
+            record['compose_opened_from_list'] = True
+        field, separator, step = stage.partition('_paste_')
+        if separator:
+            field_log = diagnostics[field]
+            field_log[step] = {**evidence, 'at': datetime.now().astimezone().isoformat(timespec='milliseconds')}
+            if evidence['outcome'] == 'failed':
+                field_log['outcome'] = 'failed'
+            else:
+                field_log['outcome'] = 'in_progress'
+        elif stage in ('recipient_input', 'body_text'):
+            field_log = diagnostics['recipient' if stage == 'recipient_input' else 'body']
+            field_log['verification'] = {**evidence, 'at': datetime.now().astimezone().isoformat(timespec='milliseconds')}
+            if evidence.get('paste_verified'):
+                field_log['outcome'] = 'confirmed'
+            elif evidence.get('verification_finished') and field_log['outcome'] != 'confirmed':
+                field_log['outcome'] = 'not_confirmed'
         write_task_unit(record_path, record, 'ready')
+
+    preparation_progress('compose_start', {})
     selected_elements = await enter_compose_recipient(
         service, phone, number, verify_selection=True, progress=preparation_progress)
     try:
@@ -635,7 +757,8 @@ async def send_task_unit(service, args, record_path):
                        for m in selected.get('messages', []))
     record['had_existing_conversation'] = bool(selected.get('messages'))
 
-    await phone.paste(text)
+    await phone.paste(text, progress=lambda step, evidence:
+        preparation_progress('body_paste_' + step, evidence))
     await asyncio.sleep(.5)
     def body_ready(rows):
         if not task_recipient_confirmed(rows, number):
@@ -646,7 +769,8 @@ async def send_task_unit(service, args, record_path):
             return False
         return True
     await wait_compose_page(service, body_ready, '正文和收件号码未确认，未执行发送',
-                            progress=preparation_progress, stage='body_text')
+                            progress=preparation_progress, stage='body_text',
+                            paste_matches=lambda rows: body_matches(rows, text))
 
     # This durable marker is written before the irreversible Enter. A restart after
     # this point is treated as uncertain and the task runner will never retry it.
@@ -668,7 +792,7 @@ async def send_task_unit(service, args, record_path):
     # A sender keeps its in-flight slot through returning to the list.
     # A later navigation error must never turn this known send into a retry.
     await list_page(service, phone, toolbar_only=True)
-    return {'status': 'sent_verified', 'device': args.device, 'phone_number': number,
+    return {'status': 'sent_verified', 'device': record['device'], 'phone_number': number,
             'sent_at': sent_at}
 
 
