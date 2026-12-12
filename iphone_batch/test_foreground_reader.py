@@ -80,6 +80,50 @@ class ForegroundReaderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.reader.probe({**self.body, 'probe_attempt': attempt}, 'one', 'base')
 
+    def test_manual_rebuild_opens_a_new_ax_session_for_the_selected_phone(self):
+        stale, fresh = Mock(), Mock()
+        stale.error = fresh.error = None
+        reader = ForegroundReader(self.service, lambda device: self.selected == device)
+        self.addCleanup(reader.close)
+        with patch('foreground_ax_session.ForegroundAXSession', side_effect=[stale, fresh]) as connect:
+            self.assertEqual(reader.prepare(self.body, 'one')['phase'], 'prepared')
+            request = {**self.body, 'generation': 2}
+            self.assertEqual(reader.prepare(request, 'other', rebuild=True)['phase'], 'cancelled')
+            stale.close.assert_not_called()
+            request['generation'] = 3
+            self.assertEqual(reader.prepare(request, 'one', rebuild=True)['phase'], 'prepared')
+        self.assertEqual([call.args for call in connect.call_args_list], [(self.root, 'one')] * 2)
+        stale.close.assert_called_once()
+        fresh.call.assert_not_called()
+
+    def test_probe_reopens_silent_ax_session_once_and_retries_same_tap(self):
+        silent = {'found': False, 'reason': 'timeout', 'elements_checked': 0}
+        for recovered in (True, False):
+            with self.subTest(recovered=recovered):
+                stale, fresh = Mock(), Mock()
+                stale.error = fresh.error = None
+                stale.call.return_value = silent
+                fresh.call.return_value = {'found': True, 'phone_number': NUMBER} if recovered else silent
+                reader = ForegroundReader(self.service, lambda device: device == 'one')
+                self.addCleanup(reader.close)
+                with patch('foreground_ax_session.ForegroundAXSession', side_effect=[stale, fresh]) as connect:
+                    def probe(attempt):
+                        return reader.probe({**self.body, 'generation': attempt, 'probe_attempt': attempt,
+                                             'attempt_id': 'same-tap', 'reconnect_after_countdown': attempt == 3},
+                                            'one', 'base')
+                    results = [probe(1), probe(2)]
+                    stale.close.assert_not_called()
+                    results.append(probe(3))
+                self.assertNotIn('reconnect_pending', results[0])
+                self.assertTrue(results[1]['reconnect_pending'])
+                self.assertEqual(results[2]['phase'], 'identified' if recovered else 'not_found')
+                if not recovered:
+                    self.assertIn('再次点击短信会话重试', results[2]['message'])
+                self.assertEqual(connect.call_count, 2)
+                self.assertEqual(stale.call.call_count, 2)
+                stale.close.assert_called_once()
+                fresh.call.assert_called_once()
+
     def test_tail_reread_updates_yesterday_without_new_bubbles(self):
         from bubble_records import date_separator
         self.results.append({'found': True, 'phone_number': NUMBER})

@@ -15,16 +15,16 @@ function savedCoversReadingRows(saved,visible){
  return false;
 }
 class ForegroundSyncController {
- constructor({request,context,apply,status,baseline=()=>[],clock=()=>Date.now(),client=crypto.randomUUID(),signature=()=>'',afterPaint=callback=>callback()}){
-   Object.assign(this,{request,context,apply,status,baseline,clock,client,signature,afterPaint});
+ constructor({request,context,apply,status,reconnectNotice=()=>{},baseline=()=>[],clock=()=>Date.now(),client=crypto.randomUUID(),signature=()=>'',afterPaint=callback=>callback()}){
+   Object.assign(this,{request,context,apply,status,reconnectNotice,baseline,clock,client,signature,afterPaint});
   this.sendSerial=0;
   this.submissions=new Map();
   this.progressWatch=null;this.progressPending=null;
   this.generation=1;this.device=null;this.number=null;this.pending=null;this.nextAt=0;
   this.seekArmed=false;
   this.sessionDevice=null;this.preparePending=null;this.prepareAt=0;this.sessionPrepared=false;
-  this.prepareTask=null;this.lastProbeGeneration=-1;
-  this.probeAttempts=0;this.probeRetryTimer=null;
+  this.prepareTask=null;this.keepPreparedOffscreen=false;this.lastProbeGeneration=-1;
+  this.probeAttempts=0;this.probeRetryTimer=null;this.probeReconnect=false;
   this.expectedSend=null;this.sendCheck=null;this.sendTimer=null;
   this.manualUntil=0;this.held=false;this.keysHeld=false;this.historyPaused=false;this.inputPaused=false;
   this.attempt=null;this.attemptSerial=0;
@@ -33,6 +33,7 @@ class ForegroundSyncController {
   this.endProgress();
   clearTimeout(this.sendTimer);this.sendTimer=null;this.sendCheck=null;
   clearTimeout(this.probeRetryTimer);this.probeRetryTimer=null;
+  if(this.probeReconnect){this.probeReconnect=false;this.reconnectNotice('');}
   const generation=this.generation++;
   this.pending?.abort();
   this.request({action:'cancel',client:this.client,generation}).catch(()=>{});
@@ -46,24 +47,41 @@ class ForegroundSyncController {
  releaseSession(){
   const device=this.sessionDevice,generation=this.generation;
   this.preparePending?.abort();this.preparePending=null;
-  this.sessionDevice=null;this.sessionPrepared=false;this.prepareAt=0;
+  this.sessionDevice=null;this.sessionPrepared=false;this.prepareAt=0;this.keepPreparedOffscreen=false;
   this.invalidate();this.seekArmed=false;
   this.expectedSend=null;
   this.submissions.clear();
   if(device)this.request({action:'release',client:this.client,generation,device}).catch(()=>{});
  }
- prepare(context){
-  if(!context.allowed){if(this.sessionDevice)this.releaseSession();return;}
-  if(context.busy||this.held||this.keysHeld||this.seekArmed||this.pending||this.clock()<this.manualUntil||this.sessionPrepared||this.preparePending||this.clock()<this.prepareAt)return;
+ rebuildReading(device){
+  const context=this.context();
+  if(device!==context.device||!context.readingAvailable)return Promise.resolve({phase:'unavailable'});
+  this.retarget(device);
+  if(context.busy||this.preparePending||this.sendCheck)return Promise.resolve({phase:'busy'});
+  this.finishAttempt('cancelled');this.invalidate();this.number=null;this.seekArmed=false;
+  this.sessionPrepared=false;this.keepPreparedOffscreen=!context.allowed;
+  return this.prepare(context,true);
+ }
+ prepare(context,rebuild=false){
+  if(!rebuild){
+   if(!context.allowed){
+    if(this.sessionDevice&&!(this.keepPreparedOffscreen&&context.readingAvailable))this.releaseSession();
+    return;
+   }
+   this.keepPreparedOffscreen=false;
+   if(context.busy||this.held||this.keysHeld||this.seekArmed||this.pending||this.clock()<this.manualUntil||this.sessionPrepared||this.preparePending||this.clock()<this.prepareAt)return;
+  }
   const device=this.device,generation=this.generation,abort=new AbortController();
   this.sessionDevice=device;this.preparePending=abort;this.prepareAt=this.clock()+2000;
-  this.prepareTask=this.request({action:'prepare',client:this.client,generation,device},abort.signal).then(result=>{
-   if(!abort.signal.aborted&&device===this.device&&generation===this.generation){
-    this.sessionPrepared=result.phase==='prepared';
-    if(result.phase==='trust_required'&&!this.pending&&!this.number&&!this.seekArmed)this.showTrustRequired(result);
-   }
+  this.prepareTask=this.request({action:rebuild?'rebuild':'prepare',client:this.client,generation,device},abort.signal).then(result=>{
+   if(abort.signal.aborted||device!==this.device||generation!==this.generation)return {phase:'cancelled'};
+   this.sessionPrepared=result.phase==='prepared';
+   if(rebuild&&this.sessionPrepared)this.status('短信识别连接已重建，请点击短信会话',false);
+   if(!rebuild&&result.phase==='trust_required'&&!this.pending&&!this.number&&!this.seekArmed)this.showTrustRequired(result);
    return result;
-  }).catch(error=>({phase:'error',error})).finally(()=>{if(this.preparePending===abort){this.preparePending=null;this.prepareTask=null;}});
+  }).catch(error=>abort.signal.aborted?{phase:'cancelled'}:{phase:'error',message:error.message})
+   .finally(()=>{if(this.preparePending===abort){this.preparePending=null;this.prepareTask=null;}});
+  return this.prepareTask;
  }
  showTrustRequired(result){
   this.sessionPrepared=false;this.prepareAt=Infinity;this.nextAt=Infinity;
@@ -94,16 +112,22 @@ class ForegroundSyncController {
    this.status('正在补充会话，已有内容保留',false);
   }catch(error){}finally{if(this.progressPending===abort)this.progressPending=null;}
  }
- retryProbe(){
+ retryProbe(reconnect=false){
   if(this.probeAttempts>=3)return false;
   this.invalidate();this.number=null;this.seekArmed=true;
-  this.nextAt=this.clock()+300;
+  this.probeReconnect=reconnect;
+  this.nextAt=this.clock()+(reconnect?3000:300);
   const generation=this.generation;
-  this.probeRetryTimer=setTimeout(()=>{
+  const schedule=()=>{
    this.probeRetryTimer=null;
-   if(generation===this.generation&&this.seekArmed)void this.tick();
-  },300);
-  this.status('会话尚未稳定，正在重试识别号码',false);
+   if(generation!==this.generation||!this.seekArmed)return;
+   const remaining=this.nextAt-this.clock();
+   if(remaining<=0){void this.tick();return;}
+   if(reconnect)this.reconnectNotice('未读取到手机页面元素，'+Math.ceil(remaining/1000)+' 秒后自动重连读取服务');
+   this.probeRetryTimer=setTimeout(schedule,reconnect?Math.min(1000,remaining):remaining);
+  };
+  schedule();
+  this.status(reconnect?'手机页面读取无响应，准备自动重连':'会话尚未稳定，正在重试识别号码',false);
   return true;
  }
  // 一次进入 = 从手指抬起（tap-complete）到阅读区首批合格气泡呈现。
@@ -214,6 +238,7 @@ class ForegroundSyncController {
  }
  activity(kind,details={}){
   this.retarget(this.context().device);
+  if(this.probeReconnect){this.seekArmed=false;this.invalidate();}
   clearTimeout(this.probeRetryTimer);this.probeRetryTimer=null;
   const now=this.clock();
   if(kind==='paste-ready'){
@@ -285,24 +310,31 @@ class ForegroundSyncController {
   const paused=!context.allowed||context.busy||this.held||this.keysHeld||this.historyPaused||this.inputPaused||this.clock()<this.manualUntil;
   if(paused){
    if(this.pending)this.invalidate();
+   if(this.probeReconnect&&!(context.allowed&&context.busy)){this.invalidate();this.seekArmed=false;}
    if(!this.number&&!(context.allowed&&context.busy&&this.seekArmed))this.seekArmed=false;
    this.status(this.historyPaused?'手机滚动后已暂停':this.inputPaused?'手机输入框已有草稿，已暂停':context.busy?'正在人工操作，自动读取让路':!context.allowed?'等待当前手机操作区可见':'等待人工操作结束',this.historyPaused||this.inputPaused);
    return;
   }
-  if(this.pending||this.clock()<this.nextAt)return;
+  if(this.pending||this.probeRetryTimer!==null||this.clock()<this.nextAt)return;
   const device=this.device,generation=this.generation,abort=new AbortController();
   const action=this.number?'tick':'probe';
+  const reconnecting=action==='probe'&&this.probeReconnect;
   this.sessionDevice=device;
   if(action==='probe'){this.seekArmed=false;this.lastProbeGeneration=generation;this.probeAttempts++;}
   this.pending=abort;
    const progressWatch=action==='tick'?this.beginProgress(this.number):null;
-  if(action==='probe')this.status('正在识别刚点击的会话号码',false);
+  if(action==='probe'){
+   const message=reconnecting?'正在自动重连短信读取服务…':'正在识别刚点击的会话号码';
+   this.status(message,false);
+   if(reconnecting)this.reconnectNotice(message);
+  }
   try{
    if(action==='probe'&&this.prepareTask)await this.prepareTask;
    if(generation!==this.generation||abort.signal.aborted)return;
    const result=await this.request({action,client:this.client,generation,device,
     ...(this.attempt?.id?{attempt_id:this.attempt.id}:{}),
-    ...(action==='probe'?{probe_attempt:this.probeAttempts}:{})},abort.signal);
+    ...(action==='probe'?{probe_attempt:this.probeAttempts}:{}),
+    ...(reconnecting?{reconnect_after_countdown:true}:{})},abort.signal);
    const current=this.context();
    if(generation!==this.generation||device!==current.device||!current.allowed||abort.signal.aborted)return;
    if(current.busy){if(action==='probe')this.retryProbe();return;}
@@ -315,12 +347,13 @@ class ForegroundSyncController {
     this.status('读取已中断，请点击当前短信会话重新识别',false);return;
    }
    if(action==='probe'&&['not_found','busy','awaiting_tap','error'].includes(result.phase)){
-    if(this.retryProbe())return;
+    if(this.retryProbe(result.reconnect_pending===true))return;
     if(result.phase==='busy'){this.nextAt=this.clock()+1000;return;}
     if(result.phase==='awaiting_tap'){this.nextAt=Infinity;return;}
     this.nextAt=Infinity;this.seekArmed=false;
     this.finishAttempt(result.phase);
-    this.status(result.phase==='not_found'?'本次未识别，等待下一次手机画面点击':result.message||'读取未完成',false);
+    this.status(reconnecting?'短信读取暂未恢复，请再次点击短信会话重试。':
+     result.message||(result.phase==='not_found'?'请打开短信会话，再点一次手机画面':'短信读取未完成，请再次点击短信会话重试。'),false);
     return;
    }
    // A successful identification starts the read immediately; the visible
@@ -346,14 +379,24 @@ class ForegroundSyncController {
    this.status(labels[result.phase]||'等待当前会话更新',this.inputPaused);
   }catch(error){
    if(!abort.signal.aborted&&generation===this.generation&&action==='probe'&&this.retryProbe())return;
-   if(!abort.signal.aborted&&generation===this.generation){this.nextAt=Infinity;this.seekArmed=false;this.finishAttempt('error');this.status('本次识别未完成，请再次点击手机会话重试',false);}
-  }finally{if(this.pending===abort)this.pending=null;if(progressWatch)this.endProgress(progressWatch);}
+   if(!abort.signal.aborted&&generation===this.generation){
+    this.nextAt=Infinity;this.seekArmed=false;this.finishAttempt('error');
+    this.status(reconnecting?'短信读取暂未恢复，请再次点击短信会话重试。':'本次识别未完成，请再次点击手机会话重试',false);
+   }
+  }finally{
+   if(reconnecting&&generation===this.generation){this.probeReconnect=false;this.reconnectNotice('');}
+   if(this.pending===abort)this.pending=null;
+   if(progressWatch)this.endProgress(progressWatch);
+  }
  }
 }
 
 if(typeof module!=='undefined'&&module.exports)module.exports={ForegroundSyncController};
 else {
  const status=document.getElementById('foreground-status'),resume=document.getElementById('foreground-resume');
+ const reconnectNotice=document.createElement('div');
+ reconnectNotice.className='foreground-reconnect-notice';reconnectNotice.setAttribute('role','status');
+ reconnectNotice.hidden=true;phoneViewport.append(reconnectNotice);
  function applyForeground(result){
   const visibleWindow=result.phase==='unconfirmed'?result.visible_window:null;
   if(result.phase==='reading_progress'||visibleWindow){
@@ -438,11 +481,13 @@ else {
   },
   context:()=>{
    const device=latest.find(row=>row.udid===active),rect=phoneViewport.getBoundingClientRect();
-   return {device:active,allowed:!!(active&&workspaceDevice===active&&!devicePreview&&!document.hidden&&
-    controlOwner===active&&!controlPaused&&device?.ready&&device.enabled!==false&&!device.readonly&&rect.bottom>0&&rect.top<window.innerHeight),
+   const readingAvailable=!!(active&&workspaceDevice===active&&!devicePreview&&!document.hidden&&
+    controlOwner===active&&!controlPaused&&device?.ready&&device.enabled!==false&&!device.readonly);
+   return {device:active,readingAvailable,allowed:readingAvailable&&rect.bottom>0&&rect.top<window.innerHeight,
     busy:busy||workspaceBusy||!!phonePastePending||!!draftEl.value.trim()||!!generatedDraft||refreshingDevices,
     inputBusy:busy||workspaceBusy||!!phonePastePending||refreshingDevices};
   },apply:applyForeground,
+  reconnectNotice:text=>{reconnectNotice.textContent=text;reconnectNotice.hidden=!text;},
   baseline:number=>outgoingBaseline(workspaceDevice,number),
   signature:()=>wallReadingSignature(currentConversation?.messages),
   afterPaint:callback=>requestAnimationFrame(()=>requestAnimationFrame(callback)),

@@ -667,6 +667,7 @@ const accessRequests=new Set();
 const accessNotices=new Map();
 const reconnectRequests=new Set(),reconnectNotices=new Map();
 const deviceMenu=document.getElementById('device-context-menu');
+const rebuildReadingButton=document.getElementById('device-context-rebuild-reading');
 function closeDeviceMenu(){deviceMenu.hidden=true;deviceMenuTarget=null;}
 function showDeviceMenu(event,device,index){
  event.preventDefault();deviceMenuTarget={device,index};deviceMenu.hidden=false;
@@ -678,6 +679,9 @@ function showDeviceMenu(event,device,index){
  reconnectButton.disabled=device.enabled===false||devicePreview||device.trust_pending||device.reconnecting||reconnectRequests.has(device.udid)||workspaceBusy||busy;
  reconnectButton.textContent=device.reconnecting?'正在重新连接…':'重新连接此设备';
  reconnectButton.title='按需修复此台信任连接，再恢复画面与操控；手机若出现信任提示，请完成确认。';
+ rebuildReadingButton.disabled=device.udid!==active||controlOwner!==active||!device.ready||device.readonly||
+  device.sms_task_busy||controlPaused||reconnectButton.disabled;
+ rebuildReadingButton.title=device.udid===active?'重建短信读取连接':'请先选中此设备';
  const rebootButton=document.getElementById('device-context-reboot');
  rebootButton.disabled=reconnectButton.disabled||device.readonly;
  rebootButton.textContent=device.reconnecting&&device.reconnect_operation==='reboot'?'正在重启手机…':'重启此手机…';
@@ -721,6 +725,18 @@ document.getElementById('device-context-readonly').addEventListener('click',()=>
 });
 document.getElementById('device-context-edit').addEventListener('click',()=>{
  const target=deviceMenuTarget;closeDeviceMenu();if(target)editDevice(target.device,target.index);
+});
+rebuildReadingButton.addEventListener('click',async()=>{
+ const target=deviceMenuTarget;closeDeviceMenu();
+ if(!target||rebuildReadingButton.disabled||!window.ForegroundSync)return;
+ const label=deviceLabel(target.device,target.index).number;
+ notice('设备 '+label+' 正在重建短信识别…');
+ const result=await window.ForegroundSync.rebuildReading(target.device.udid);
+ if(result.phase==='cancelled'&&active!==target.device.udid)return;
+ const messages={prepared:'短信识别连接已重建，请点击手机中的短信会话',busy:'设备正在处理操作，请稍后再重建短信识别',
+  cancelled:'短信识别重建已取消',unavailable:'请选中可操作的设备后重建短信识别',
+  trust_required:'请在手机上确认信任后再重建短信识别'};
+ notice('设备 '+label+' '+(messages[result.phase]||'短信识别未能重建，请稍后重试'));
 });
 document.getElementById('device-context-reconnect').addEventListener('click',async()=>{
  const target=deviceMenuTarget;closeDeviceMenu();if(!target||target.device.enabled===false||devicePreview)return;

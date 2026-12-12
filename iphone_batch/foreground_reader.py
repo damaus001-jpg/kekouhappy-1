@@ -97,6 +97,7 @@ class ForegroundReader:
         self._session_device = None
         self._session_client = None
         self._session_generation = -1
+        self._empty_probe = None
 
     def _ensure_session(self, client, device, generation, cancelled):
         if self._native_injected:
@@ -145,7 +146,7 @@ class ForegroundReader:
         with self._session_lock:
             self._close_session_locked()
 
-    def prepare(self, body, device):
+    def prepare(self, body, device, *, rebuild=False):
         client, generation = self.identity(body)
         try:
             state = self._state(body, device)
@@ -154,13 +155,21 @@ class ForegroundReader:
         cancelled = lambda: state.cancelled.is_set() or not self.eligible(device)
         if cancelled():
             return {'phase': 'cancelled'}
-        if not self.service.phone_lock.acquire(blocking=False):
+        acquired_phone = (self.service.phone_lock.acquire(timeout=2) if rebuild
+                          else self.service.phone_lock.acquire(blocking=False))
+        if not acquired_phone:
             return {'phase': 'busy'}
         operation_lock = self.service.device_lock(device)
         acquired = operation_lock.acquire(blocking=False)
         try:
             if not acquired or not self.eligible(device):
                 return {'phase': 'busy'}
+            if rebuild:
+                with self._session_lock:
+                    if cancelled():
+                        raise ReadingCancelled()
+                    self._close_session_locked(device=device)
+                self._empty_probe = None
             self._ensure_session(client, device, generation, cancelled)
             return {'phase': 'prepared'}
         except PhoneTrustRequired as error:
@@ -270,6 +279,18 @@ class ForegroundReader:
             if cancelled():
                 raise ReadingCancelled()
             client, generation = self.identity(body)
+            previous_empty = self._empty_probe
+            self._empty_probe = None
+            reconnecting = (attempt == 3 and body.get('reconnect_after_countdown') is True
+                            and attempt_id is not None
+                            and previous_empty == (client, device, attempt_id, 2)
+                            and not self._native_injected)
+            if reconnecting:
+                with self._session_lock:
+                    if cancelled():
+                        raise ReadingCancelled()
+                    self._close_session_locked(client=client, device=device)
+                self.timing.record(event='identify', device=device, phase='ax_reconnect', **trace)
             identify_started = self.clock()
             if self._native_injected:
                 result = self.native(device, 'auto_probe', base, options, cancelled)
@@ -281,11 +302,23 @@ class ForegroundReader:
                 raise ReadingCancelled()
             if not result.get('found'):
                 elements_checked = result.get('elements_checked', 0)
+                no_elements = result.get('reason') == 'timeout' and elements_checked == 0
+                reconnect_pending = (no_elements and attempt == 2 and attempt_id is not None
+                                     and previous_empty == (client, device, attempt_id, 1)
+                                     and not self._native_injected)
+                if (no_elements and attempt == 1 and attempt_id is not None) or reconnect_pending:
+                    self._empty_probe = (client, device, attempt_id, attempt)
                 if attempt_id:
                     self.timing.record(event='identify', device=device, phase='not_found',
                                        reason=result.get('reason'), elements_checked=elements_checked,
-                                       probe_attempt=attempt, seconds=round(identify_elapsed, 3), **trace)
-                return {'phase': 'not_found', 'elements_checked': elements_checked}
+                                       probe_attempt=attempt, seconds=round(identify_elapsed, 3),
+                                       ax_reconnect_pending=reconnect_pending, **trace)
+                response = {'phase': 'not_found', 'elements_checked': elements_checked}
+                if reconnect_pending:
+                    response['reconnect_pending'] = True
+                if no_elements and reconnecting:
+                    response['message'] = '短信读取暂未恢复，请再次点击短信会话重试。'
+                return response
             state.number = result['phone_number']
             state.contact = result.get('contact') or state.number
             state.needs_read = True
